@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// Builds the BVH of one placed object on the graphics card. The CPU writes the shape of the
+// tree (it depends only on the number of triangles); this fills in the triangles and boxes.
+// The buffer is laid out as trace.comp reads it.
+// After changing this file run:
+//   glslangValidator --target-env vulkan1.2 --vn kBuildShader src/build.comp -o src/build_shader.h
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Scene { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+
+layout(push_constant) uniform Push {
+    uvec2 scene, vertices, indices, instance;
+    uint count, stride, indexBytes, first, nodes, boxes;  // boxes: 0 triangles, 1 boxes
+} push;
+
+uvec2 at(uvec2 address, uint bytes) {
+    uint carry;
+    uint low = uaddCarry(address.x, bytes, carry);
+    return uvec2(low, address.y + carry);
+}
+
+uint index_of(uint i) {
+    if (push.indexBytes == 0u) return push.first + i;
+    uvec2 a = at(push.indices, i * push.indexBytes);
+    if (push.indexBytes == 4u) return push.first + Words(a).w[0];
+    uint word = Words(uvec2(a.x & ~3u, a.y)).w[0];
+    return push.first + ((a.x & 2u) != 0u ? word >> 16 : word & 0xffffu);
+}
+
+void main() {
+    Scene scene = Scene(push.scene);
+    uint me = gl_GlobalInvocationID.x;
+    uint corners = 1u + push.nodes * 2u;
+    if (push.boxes == 0u) {
+        if (me >= push.count) return;
+        Words m = Words(push.instance);  // 3 rows of 4: how the object is placed
+        for (uint k = 0u; k < 3u; k++) {
+            Words v = Words(at(push.vertices, index_of(me * 3u + k) * push.stride));
+            vec4 p = vec4(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]),
+                          uintBitsToFloat(v.w[2]), 1.0);
+            vec3 moved;
+            for (uint row = 0u; row < 3u; row++)
+                moved[row] = dot(vec4(uintBitsToFloat(m.w[row * 4u]), uintBitsToFloat(m.w[row * 4u + 1u]),
+                                      uintBitsToFloat(m.w[row * 4u + 2u]),
+                                      uintBitsToFloat(m.w[row * 4u + 3u])), p);
+            scene.v[corners + me * 3u + k] = vec4(moved, 0.0);
+        }
+        return;
+    }
+    if (me >= push.nodes) return;
+    // Walk down from the top to find which triangles this node holds.
+    uint node = 0u, first = 0u, count = push.count;
+    while (node != me) {
+        uint right = uint(scene.v[1u + node * 2u].w);
+        uint half_count = count / 2u;
+        if (me < right) {
+            node = node + 1u;
+            count = half_count;
+        } else {
+            node = right;
+            first += half_count;
+            count -= half_count;
+        }
+    }
+    vec3 lo = vec3(1e30), hi = vec3(-1e30);
+    for (uint i = corners + first * 3u; i < corners + (first + count) * 3u; i++) {
+        lo = min(lo, scene.v[i].xyz);
+        hi = max(hi, scene.v[i].xyz);
+    }
+    vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
+    scene.v[1u + me * 2u].xyz = lo - extra;
+    scene.v[2u + me * 2u].xyz = hi + extra;
+}

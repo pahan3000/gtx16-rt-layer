@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -142,7 +143,11 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     D(vkCreateAccelerationStructureKHR); D(vkDestroyAccelerationStructureKHR);
     D(vkGetAccelerationStructureBuildSizesKHR); D(vkCmdBuildAccelerationStructuresKHR);
     D(vkGetAccelerationStructureDeviceAddressKHR); D(vkUnmapMemory);
-    const uint32_t triangles = sizeof(kScene) / sizeof(kScene[0]), half = triangles / 2;
+    const char *gpu_env = std::getenv("GTX16_GPU_BUILD");
+    const bool one = gpu_env && *gpu_env == '1';  // one object, built and traced in one go
+    const int objects_n = one ? 1 : 2;
+    const uint32_t triangles = sizeof(kScene) / sizeof(kScene[0]),
+                   half = one ? triangles : triangles / 2;
     std::vector<VkBuffer> buffers;
     std::vector<VkDeviceMemory> memories;
     auto input = [&](VkDeviceSize bytes, VkBufferUsageFlags usage, VkDeviceAddress *at) {
@@ -179,8 +184,9 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     VkAccelerationStructureGeometryKHR geometry[3];
     VkAccelerationStructureBuildGeometryInfoKHR builds[3];
     VkAccelerationStructureBuildRangeInfoKHR range[3] = {
-        {half, 0, 0, 0}, {triangles - half, 0, 0, 0}, {2, 0, 0, 0}};
+        {half, 0, 0, 0}, {triangles - half, 0, 0, 0}, {uint32_t(objects_n), 0, 0, 0}};
     for (int i = 0; i < 3; i++) {
+        if (one && i == 1) { objects[1] = VK_NULL_HANDLE; continue; }
         geometry[i] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         if (i < 2) {
             geometry[i].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
@@ -226,7 +232,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     // Object 1 is mirrored. Object 2 is turned a quarter and moved.
     const VkTransformMatrixKHR place[2] = {{{{-1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
                                            {{{0, -1, 0, 0.5f}, {1, 0, 0, 0.25f}, {0, 0, 1, 0}}}};
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < objects_n; i++) {
         VkAccelerationStructureDeviceAddressInfoKHR where{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
         where.accelerationStructure = objects[i];
@@ -242,7 +248,12 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     OK(vkBeginCommandBuffer(cmd, &begin));
+    if (one) {  // bound first, so the layer has to put it back after its build
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    }
     for (int i = 0; i < 3; i++) {
+        if (one && i == 1) continue;
         const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range[i];
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &builds[i], &ranges);
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
@@ -250,14 +261,17 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &built, 0, nullptr, 0, nullptr);
     }
-    OK(vkEndCommandBuffer(cmd));
-    VkCommandBuffer builder = cmd;  // the rays are traced by a second submission
-    OK(vkAllocateCommandBuffers(device, &cbai, &cmd));
-    OK(vkBeginCommandBuffer(cmd, &begin));
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &built, 0, nullptr, 0, nullptr);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    VkCommandBuffer builder = VK_NULL_HANDLE;
+    if (!one) {  // the rays are traced by a second submission
+        OK(vkEndCommandBuffer(cmd));
+        builder = cmd;
+        OK(vkAllocateCommandBuffers(device, &cbai, &cmd));
+        OK(vkBeginCommandBuffer(cmd, &begin));
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &built, 0, nullptr, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    }
     vkCmdDispatch(cmd, 4, 1, 1);
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -274,12 +288,12 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     int wrong = 0;
     for (int frame = 0; frame < 2; frame++) {
         const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < objects_n; i++)
             for (int k = 0; k < 3; k++)
                 object_list[i].transform.matrix[k][3] = place[i].matrix[k][3] + shift[k];
         VkSubmitInfo first = submit;
         first.pCommandBuffers = &builder;
-        OK(vkQueueSubmit(queue, 1, &first, VK_NULL_HANDLE));
+        if (!one) OK(vkQueueSubmit(queue, 1, &first, VK_NULL_HANDLE));
         OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
         int right = 0, hits = 0;
@@ -293,12 +307,12 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
             hits += r[3] == 1.0f;
         }
         std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
-                    frame ? "after moving" : "with 2 objects", right, hits);
+                    frame ? "after moving" : one ? "with 1 object, built on the GPU" : "with 2 objects", right, hits);
         wrong += 256 - right;
     }
 
     vkDestroyCommandPool(device, commands, nullptr);
-    for (auto object : objects) vkDestroyAccelerationStructureKHR(device, object, nullptr);
+    for (auto object : objects) if (object) vkDestroyAccelerationStructureKHR(device, object, nullptr);
     for (size_t i = 0; i < buffers.size(); i++) {
         vkDestroyBuffer(device, buffers[i], nullptr);
         vkFreeMemory(device, memories[i], nullptr);

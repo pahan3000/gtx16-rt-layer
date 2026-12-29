@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "build_shader.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +76,23 @@ struct Build {
     std::shared_ptr<Staging> staged;  // copies of data in graphics card memory
 };
 
+// What the program has set for compute, so we can put it back after our own work.
+struct Pushed {
+    VkPipelineLayout layout;
+    VkShaderStageFlags stages;
+    uint32_t offset;
+    std::vector<char> bytes;
+};
+struct Bound {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::vector<Pushed> pushed;
+};
+struct BuildPush {  // as in build.comp
+    uint64_t scene, vertices, indices, instance;
+    uint32_t count, stride, index_bytes, first, nodes, boxes;
+};
+const uint32_t kMaxGpuTriangles = 65536;
+
 }  // namespace
 
 struct Capture {
@@ -84,8 +102,16 @@ struct Capture {
 #define FIELD(n) PFN_vk##n n = nullptr;
     CALLS(FIELD)
     FIELD(GetBufferMemoryRequirements) FIELD(CmdCopyBuffer) FIELD(CmdPipelineBarrier)
-    FIELD(QueueWaitIdle)
+    FIELD(QueueWaitIdle) FIELD(CreateShaderModule) FIELD(DestroyShaderModule)
+    FIELD(CreatePipelineLayout) FIELD(DestroyPipelineLayout) FIELD(CreateComputePipelines)
+    FIELD(DestroyPipeline) FIELD(CmdDispatch) FIELD(CmdUpdateBuffer)
+    FIELD(CmdBindPipeline) FIELD(CmdPushConstants) FIELD(CmdPushConstants2KHR)
 #undef FIELD
+    VkPipeline builder = VK_NULL_HANDLE;  // builds on the GPU; only with GTX16_GPU_BUILD=1
+    VkPipelineLayout builder_layout = VK_NULL_HANDLE;
+    std::unordered_map<VkCommandBuffer, Bound> bound;
+    std::unordered_map<VkAccelerationStructureKHR, Geometry> single;  // objects for the GPU
+    unsigned gpu_builds = 0;
     unsigned copies = 0;
     std::mutex lock;
     std::unordered_map<VkBuffer, Buffer> buffers;
@@ -408,6 +434,113 @@ void stage(Capture &c, VkCommandBuffer cmd, Build &build) {
     build.staged = std::move(s);
 }
 
+bool gpu_mode() {
+    const char *on = std::getenv("GTX16_GPU_BUILD");
+    return on && *on == '1';
+}
+
+// Writes the shape of the tree over triangles [first, first + count), as build_node does.
+uint32_t shape(std::vector<float> &nodes, uint32_t first, uint32_t count) {
+    const uint32_t me = (uint32_t)nodes.size() / 8;
+    nodes.resize(nodes.size() + 8);
+    float a = (float)first, b = (float)count;
+    if (count > kLeaf) {
+        shape(nodes, first, count / 2);
+        a = (float)shape(nodes, first + count / 2, count - count / 2);
+        b = 0;
+    }
+    nodes[me * 8 + 3] = a;
+    nodes[me * 8 + 7] = b;
+    return me;
+}
+
+void full_barrier(Capture &c, VkCommandBuffer cmd, VkPipelineStageFlags from, VkAccessFlags wrote,
+                  VkPipelineStageFlags to, VkAccessFlags reads) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = wrote;
+    barrier.dstAccessMask = reads;
+    c.CmdPipelineBarrier(cmd, from, to, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+// Records the GPU work that builds the scene. Only one object, placed once, for now.
+void gpu_build(Capture &c, VkCommandBuffer cmd, const Build &build) {
+    const char *why = nullptr;
+    if (build.count != 1 || build.pointers || c.single.size() != 1)
+        why = "only one object is supported";
+    Geometry g{};
+    if (!why) g = c.single.begin()->second;
+    const auto &d = g.data;
+    const uint32_t count = g.range.primitiveCount;
+    if (!why && (!count || count > kMaxGpuTriangles)) why = "too many or no triangles";
+    if (!why && d.vertexFormat != VK_FORMAT_R32G32B32_SFLOAT &&
+        d.vertexFormat != VK_FORMAT_R32G32B32A32_SFLOAT)
+        why = "this vertex format is not supported yet";
+    if (!why && d.indexType != VK_INDEX_TYPE_NONE_KHR && d.indexType != VK_INDEX_TYPE_UINT16 &&
+        d.indexType != VK_INDEX_TYPE_UINT32)
+        why = "this index type is not supported yet";
+    if (!why && d.transformData.deviceAddress) why = "geometry transforms are not supported yet";
+    if (why) {
+        c.log("GPU scene not built: %s", why);
+        return;
+    }
+
+    BuildPush push{};
+    push.scene = c.address;
+    push.vertices = d.vertexData.deviceAddress;
+    push.instance = build.instances;
+    push.count = count;
+    push.stride = (uint32_t)d.vertexStride;
+    push.first = g.range.firstVertex;
+    if (d.indexType == VK_INDEX_TYPE_NONE_KHR) {
+        push.vertices += g.range.primitiveOffset;
+    } else {
+        push.index_bytes = d.indexType == VK_INDEX_TYPE_UINT32 ? 4 : 2;
+        push.indices = d.indexData.deviceAddress + g.range.primitiveOffset;
+    }
+    std::vector<float> nodes;
+    shape(nodes, 0, count);
+    push.nodes = (uint32_t)nodes.size() / 8;
+    const float header[4] = {(float)push.nodes, 0, 0, 0};
+
+    full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    c.CmdUpdateBuffer(cmd, c.scene_buffer, 0, sizeof(header), header);
+    const char *bytes = (const char *)nodes.data();
+    for (size_t at = 0, size = nodes.size() * 4; at < size; at += 65536)  // Vulkan's limit
+        c.CmdUpdateBuffer(cmd, c.scene_buffer, 16 + at, std::min<size_t>(65536, size - at), bytes + at);
+    full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.builder);
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        push.boxes = pass;
+        c.CmdPushConstants(cmd, c.builder_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        c.CmdDispatch(cmd, ((pass ? push.nodes : count) + 63) / 64, 1, 1);
+        full_barrier(c, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                     pass ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_SHADER_READ_BIT);
+    }
+    // Put the program's own pipeline and constants back.
+    const Bound &was = c.bound[cmd];
+    if (was.pipeline) c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, was.pipeline);
+    for (const Pushed &p : was.pushed)
+        c.CmdPushConstants(cmd, p.layout, p.stages, p.offset, (uint32_t)p.bytes.size(), p.bytes.data());
+    if (++c.gpu_builds <= 10) c.log("scene built on the GPU: 1 object, %u triangles", count);
+}
+
+void pushed(Capture &c, VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
+            uint32_t offset, uint32_t size, const void *values) {
+    std::lock_guard<std::mutex> guard(c.lock);
+    auto &list = c.bound[cmd].pushed;
+    for (auto i = list.begin(); i != list.end(); ++i)
+        if (i->offset == offset && i->stages == stages && i->bytes.size() == size) {
+            list.erase(i);
+            break;
+        }
+    list.push_back({layout, stages, offset, {(const char *)values, (const char *)values + size}});
+}
+
 void process(Capture &c, const std::vector<Build> &builds) {
     for (const Build &build : builds) {
         if (build.kind == Build::Object) {
@@ -564,8 +697,28 @@ HOOK(VkResult, BeginCommandBuffer)(VkCommandBuffer cmd, const VkCommandBufferBeg
     {
         std::lock_guard<std::mutex> guard(c.lock);
         c.builds.erase(cmd);
+        c.bound.erase(cmd);
     }
     return c.BeginCommandBuffer(cmd, info);
+}
+HOOK(void, CmdBindPipeline)(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    Capture &c = of(cmd);
+    if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.bound[cmd].pipeline = pipeline;
+    }
+    c.CmdBindPipeline(cmd, point, pipeline);
+}
+HOOK(void, CmdPushConstants)(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
+                             uint32_t offset, uint32_t size, const void *values) {
+    Capture &c = of(cmd);
+    pushed(c, cmd, layout, stages, offset, size, values);
+    c.CmdPushConstants(cmd, layout, stages, offset, size, values);
+}
+HOOK(void, CmdPushConstants2KHR)(VkCommandBuffer cmd, const VkPushConstantsInfoKHR *info) {
+    Capture &c = of(cmd);
+    pushed(c, cmd, info->layout, info->stageFlags, info->offset, info->size, info->pValues);
+    c.CmdPushConstants2KHR(cmd, info);
 }
 HOOK(VkDeviceAddress, GetAccelerationStructureDeviceAddressKHR)(
     VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *info) {
@@ -581,6 +734,7 @@ HOOK(void, DestroyAccelerationStructureKHR)(VkDevice device, VkAccelerationStruc
     {
         std::lock_guard<std::mutex> guard(c.lock);
         c.meshes.erase(object);
+        c.single.erase(object);
         for (auto i = c.objects.begin(); i != c.objects.end();)
             i = i->second == object ? c.objects.erase(i) : std::next(i);
     }
@@ -618,6 +772,15 @@ HOOK(void, CmdBuildAccelerationStructuresKHR)(
             }
         }
         std::lock_guard<std::mutex> guard(c.lock);
+        if (c.builder) {  // the CPU reads nothing in this mode
+            if (top)
+                gpu_build(c, cmd, build);
+            else if (build.geometry.size() == 1)
+                c.single[build.to] = build.geometry[0];
+            else
+                c.log("GPU scene: an object with several parts is not supported yet");
+            continue;
+        }
         stage(c, cmd, build);
         c.builds[cmd].push_back(std::move(build));
     }
@@ -645,6 +808,12 @@ HOOK(VkResult, QueueSubmit2)(VkQueue queue, uint32_t count, const VkSubmitInfo2 
 }  // namespace
 
 PFN_vkVoidFunction capture_hook(const char *name) {
+    if (gpu_mode()) {  // to put the program's state back after our own GPU work
+        if (!std::strcmp(name, "vkCmdBindPipeline")) return (PFN_vkVoidFunction)CmdBindPipeline;
+        if (!std::strcmp(name, "vkCmdPushConstants")) return (PFN_vkVoidFunction)CmdPushConstants;
+        if (!std::strcmp(name, "vkCmdPushConstants2") || !std::strcmp(name, "vkCmdPushConstants2KHR"))
+            return (PFN_vkVoidFunction)CmdPushConstants2KHR;
+    }
 #define MATCH(n, fn) \
     if (!std::strcmp(name, "vk" n)) return (PFN_vkVoidFunction)fn;
 #define SAME(n) MATCH(#n, n)
@@ -666,8 +835,13 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 #define LOAD(n) c->n = (PFN_vk##n)gdpa(device, "vk" #n);
     CALLS(LOAD)
     LOAD(GetBufferMemoryRequirements) LOAD(CmdCopyBuffer) LOAD(CmdPipelineBarrier)
-    LOAD(QueueWaitIdle)
+    LOAD(QueueWaitIdle) LOAD(CreateShaderModule) LOAD(DestroyShaderModule)
+    LOAD(CreatePipelineLayout) LOAD(DestroyPipelineLayout) LOAD(CreateComputePipelines)
+    LOAD(DestroyPipeline) LOAD(CmdDispatch) LOAD(CmdUpdateBuffer)
+    LOAD(CmdBindPipeline) LOAD(CmdPushConstants) LOAD(CmdPushConstants2KHR)
 #undef LOAD
+    if (!c->CmdPushConstants2KHR)
+        c->CmdPushConstants2KHR = (PFN_vkCmdPushConstants2KHR)gdpa(device, "vkCmdPushConstants2");
     if (!c->MapMemory2KHR) c->MapMemory2KHR = (PFN_vkMapMemory2KHR)gdpa(device, "vkMapMemory2");
     if (!c->UnmapMemory2KHR)
         c->UnmapMemory2KHR = (PFN_vkUnmapMemory2KHR)gdpa(device, "vkUnmapMemory2");
@@ -680,7 +854,8 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = kSceneBytes;
-    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bool ok = c->GetBufferDeviceAddress &&
               c->CreateBuffer(device, &info, nullptr, &c->scene_buffer) == VK_SUCCESS;
     if (ok) {
@@ -709,6 +884,28 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
             c->address = c->GetBufferDeviceAddress(device, &where);
         }
     }
+    if (ok && gpu_mode()) {
+        VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module.codeSize = sizeof(kBuildShader);
+        module.pCode = kBuildShader;
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BuildPush)};
+        VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout.pushConstantRangeCount = 1;
+        layout.pPushConstantRanges = &range;
+        VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        pipeline.stage.pName = "main";
+        if (c->CreatePipelineLayout(device, &layout, nullptr, &c->builder_layout) == VK_SUCCESS &&
+            c->CreateShaderModule(device, &module, nullptr, &pipeline.stage.module) == VK_SUCCESS) {
+            pipeline.layout = c->builder_layout;
+            if (c->CreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr,
+                                          &c->builder) != VK_SUCCESS)
+                c->builder = VK_NULL_HANDLE;
+            c->DestroyShaderModule(device, pipeline.stage.module, nullptr);
+        }
+        c->log(c->builder ? "GPU build is on" : "GPU build: could not make the pipeline");
+    }
     std::lock_guard<std::mutex> guard(g_lock);
     g_captures[key(device)] = c;
     if (!ok) c->address = 0;  // the caller checks this
@@ -718,6 +915,8 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 void capture_destroy(Capture *c) {
     if (!c) return;
     c->builds.clear();  // frees the copies
+    if (c->builder) c->DestroyPipeline(c->device, c->builder, nullptr);
+    if (c->builder_layout) c->DestroyPipelineLayout(c->device, c->builder_layout, nullptr);
     if (c->scene_buffer) c->DestroyBuffer(c->device, c->scene_buffer, nullptr);
     if (c->scene_memory) c->FreeMemory(c->device, c->scene_memory, nullptr);
     {

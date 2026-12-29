@@ -16,8 +16,17 @@ set "ADMIN="
 net session >nul 2>&1 && set "ADMIN=1"
 if defined ADMIN reg add "%KEY%" /v "%~dp0gtx16_layer.json" /t REG_DWORD /d 0 /f >nul
 dx12\gtx16_dx12test.exe > logs\gtx16_dx12test.txt 2>&1
+rem Once more, with the search tree built on the graphics card.
+set "GTX16_GPU_BUILD=1"
+set "GTX16_LOG=%~dp0logs\gtx16_dx12_layer_gpu.log"
+del logs\gtx16_dx12_layer_gpu.log 2>nul
+dx12\gtx16_dx12test.exe > logs\gtx16_dx12test_gpu.txt 2>&1
+set "GTX16_GPU_BUILD="
 if defined ADMIN reg delete "%KEY%" /v "%~dp0gtx16_layer.json" /f >nul
 type logs\gtx16_dx12test.txt
+echo.
+echo Built on the graphics card:
+type logs\gtx16_dx12test_gpu.txt
 echo.
 if exist logs\gtx16_dx12_layer.log (findstr /c:"layer loaded" /c:"engine:" /c:"GPU:" /c:"ray" /c:"object" /c:"scene" logs\gtx16_dx12_layer.log) else (echo The layer was NOT loaded.)
 echo.
