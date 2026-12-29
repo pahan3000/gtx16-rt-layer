@@ -1249,11 +1249,14 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
                 type++;
             made = c->AllocateMemory(device, &allocate, nullptr, &c->work_memory) == VK_SUCCESS &&
                    c->BindBufferMemory(device, c->work_buffer, c->work_memory, 0) == VK_SUCCESS;
+            if (made) {
+                const uint32_t type = allocate.memoryTypeIndex;
+                c->log("GPU work buffer: %.1f MiB, memory type %u, heap %u, flags 0x%x",
+                       double(need.size) / (1024.0 * 1024.0), type,
+                       memory.memoryTypes[type].heapIndex, memory.memoryTypes[type].propertyFlags);
+            }
         }
         if (made) {
-            c->log("GPU work buffer: %.1f MiB, memory type %u, heap %u, flags 0x%x",
-                   double(need.size) / (1024.0 * 1024.0), type,
-                   memory.memoryTypes[type].heapIndex, memory.memoryTypes[type].propertyFlags);
             VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
             where.buffer = c->work_buffer;
             c->work = c->GetBufferDeviceAddress(device, &where);
