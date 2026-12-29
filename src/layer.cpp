@@ -537,9 +537,37 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
         fake = data.fake;
         scene = data.scene;
     }
-    if (ray || number == 1)
-        logf("shader module #%u: %u bytes, ray query: %s", number, (unsigned)info->codeSize,
-             ray ? "YES" : "no");
+    // E-Day diagnostics: report the SPIR-V header and capabilities for every
+    // early module. This distinguishes "no ray-query capability" from a
+    // detector/parser problem without changing the shader sent to the driver.
+    if (number <= 120) {
+        const uint32_t *words = info->pCode;
+        const size_t word_count = info->codeSize / sizeof(uint32_t);
+        if (words && word_count >= 5 && words[0] == 0x07230203u) {
+            char capabilities[192] = {};
+            size_t used = 0;
+            for (size_t i = 5; i < word_count;) {
+                const uint32_t count = words[i] >> 16;
+                const uint32_t op = words[i] & 0xffff;
+                if (!count || i + count > word_count) break;
+                if (op != 17 /* OpCapability */) break;
+                for (uint32_t j = 1; j < count && used + 16 < sizeof(capabilities); ++j) {
+                    const int written = std::snprintf(capabilities + used,
+                        sizeof(capabilities) - used, "%s%u", used ? "," : "", words[i + j]);
+                    if (written < 0) break;
+                    used += (size_t)written;
+                }
+                i += count;
+            }
+            logf("shader module #%u: %u bytes, SPIR-V %u.%u, bound %u, ray query: %s, capabilities: [%s]",
+                 number, (unsigned)info->codeSize, (words[1] >> 16) & 0xff,
+                 (words[1] >> 8) & 0xff, words[3], ray ? "YES" : "no", capabilities);
+        } else {
+            logf("shader module #%u: %u bytes, non-SPIR-V or invalid header, magic=%08x, ray query: %s",
+                 number, (unsigned)info->codeSize, words && word_count ? words[0] : 0,
+                 ray ? "YES" : "no");
+        }
+    }
     std::vector<uint32_t> changed;
     if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, scene)) {
         if (fake && ray) logf("ray query shader #%u NOT rewritten: the driver gets it as it is", number);
