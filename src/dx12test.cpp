@@ -62,10 +62,9 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
     OK(device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline)));
     std::printf("Ray query shader accepted: yes\n");
 
-    const bool one = GetEnvironmentVariableW(L"GTX16_GPU_BUILD", nullptr, 0) != 0;
-    const int objects_n = one ? 1 : 2;  // one object: built and traced in one list
+    const bool together = GetEnvironmentVariableW(L"GTX16_GPU_BUILD", nullptr, 0) != 0;
     const UINT triangles = sizeof(kScene) / sizeof(kScene[0]),
-               half = one ? triangles : triangles / 2;
+               half = triangles / 2;
     const auto read = D3D12_RESOURCE_STATE_GENERIC_READ;
     ID3D12Resource *vertices = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, triangles * 36, read);
     ID3D12Resource *indices = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, triangles * 12, read);
@@ -110,7 +109,6 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC builds[3] = {};
     ID3D12Resource *built[3] = {};
     for (int i = 0; i < 3; i++) {
-        if (one && i == 1) continue;
         auto &in = builds[i].Inputs;
         in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
         if (i < 2) {
@@ -127,7 +125,7 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
             in.pGeometryDescs = &geometry[i];
         } else {
             in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-            in.NumDescs = objects_n;
+            in.NumDescs = 2;
             in.InstanceDescs = instances->GetGPUVirtualAddress();
         }
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO need = {};
@@ -145,7 +143,7 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
     // Object 1 is mirrored. Object 2 is turned a quarter and moved.
     const float place[2][3][4] = {{{-1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}},
                                   {{0, -1, 0, 0.5f}, {1, 0, 0, 0.25f}, {0, 0, 1, 0}}};
-    for (int i = 0; i < objects_n; i++) {
+    for (int i = 0; i < 2; i++) {
         object[i] = {};
         std::memcpy(object[i].Transform, place[i], sizeof(place[i]));
         object[i].InstanceMask = 0xff;
@@ -169,12 +167,11 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         list->ResourceBarrier(1, &ready);
     }
     for (int i = 0; i < 3; i++) {
-        if (one && i == 1) continue;
         list->BuildRaytracingAccelerationStructure(&builds[i], 0, nullptr);
         barrier(list, built[i]);
     }
     ID3D12GraphicsCommandList4 *builder = nullptr;
-    if (!one) {  // the rays are traced in a second list, sent after the builds
+    if (!together) {  // the rays are traced in a second list, sent after the builds
         OK(list->Close());
         builder = list;
         OK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&memory)));
@@ -200,10 +197,10 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
     int wrong = 0;
     for (int frame = 0; frame < 2; frame++) {
         const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
-        for (int i = 0; i < objects_n; i++)
+        for (int i = 0; i < 2; i++)
             for (int k = 0; k < 3; k++) object[i].Transform[k][3] = place[i][k][3] + shift[k];
         ID3D12CommandList *const first[] = {builder}, *const lists[] = {list};
-        if (!one) queue->ExecuteCommandLists(1, first);
+        if (!together) queue->ExecuteCommandLists(1, first);
         queue->ExecuteCommandLists(1, lists);
         OK(queue->Signal(fence, frame + 1));
         OK(fence->SetEventOnCompletion(frame + 1, nullptr));  // waits here
@@ -221,7 +218,7 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         }
         readback->Unmap(0, nullptr);
         std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
-                    frame ? "after moving" : one ? "with 1 object, built on the GPU" : "with 2 objects", right, hits);
+                    frame ? "after moving" : together ? "with 2 objects, built on the GPU" : "with 2 objects", right, hits);
         wrong += 256 - right;
     }
     return wrong == 0 ? 0 : fail("the traced rays are wrong");  // the process ends next

@@ -1,20 +1,24 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
-// Builds the BVH of one placed object on the graphics card. The CPU writes the shape of the
-// tree (it depends only on the number of triangles); this fills in the triangles and boxes.
-// The buffer is laid out as trace.comp reads it.
+// Builds the BVH on the graphics card. The scene buffer is laid out as trace.comp reads it.
+// The work buffer is ours: sizes of later steps, the list of objects, the list of placed
+// objects and the triangles of every object (see capture.cpp for the offsets).
 // After changing this file run:
 //   glslangValidator --target-env vulkan1.2 --vn kBuildShader src/build.comp -o src/build_shader.h
 layout(local_size_x = 64) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer Scene { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vectors { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Records { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
 
 layout(push_constant) uniform Push {
-    uvec2 scene, vertices, indices, instance;
-    uint count, stride, indexBytes, first, nodes, boxes;  // boxes: 0 triangles, 1 boxes
+    uvec2 scene, work, vertices, indices, instances;
+    uint count, stride, indexBytes, first, step, to, objects;
 } push;
+
+const uint kObjects = 64u, kPlaced = kObjects + 4096u * 16u, kStore = kPlaced + 4096u * 16u;
+const uint kMaxScene = 65536u, kLeaf = 4u;
 
 uvec2 at(uvec2 address, uint bytes) {
     uint carry;
@@ -30,47 +34,133 @@ uint index_of(uint i) {
     return push.first + ((a.x & 2u) != 0u ? word >> 16 : word & 0xffffu);
 }
 
-void main() {
-    Scene scene = Scene(push.scene);
-    uint me = gl_GlobalInvocationID.x;
-    uint corners = 1u + push.nodes * 2u;
-    if (push.boxes == 0u) {
-        if (me >= push.count) return;
-        Words m = Words(push.instance);  // 3 rows of 4: how the object is placed
-        for (uint k = 0u; k < 3u; k++) {
-            Words v = Words(at(push.vertices, index_of(me * 3u + k) * push.stride));
-            vec4 p = vec4(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]),
-                          uintBitsToFloat(v.w[2]), 1.0);
-            vec3 moved;
-            for (uint row = 0u; row < 3u; row++)
-                moved[row] = dot(vec4(uintBitsToFloat(m.w[row * 4u]), uintBitsToFloat(m.w[row * 4u + 1u]),
-                                      uintBitsToFloat(m.w[row * 4u + 2u]),
-                                      uintBitsToFloat(m.w[row * 4u + 3u])), p);
-            scene.v[corners + me * 3u + k] = vec4(moved, 0.0);
-        }
-        return;
+// How many nodes a tree over n triangles has. Each level holds only sizes s and s + 1.
+uint nodes_of(uint n) {
+    if (n == 0u) return 0u;
+    uint s = n, a = 1u, b = 0u, total = 1u;
+    while (true) {
+        uint sa = s > kLeaf ? a : 0u, sb = s + 1u > kLeaf ? b : 0u;  // those that split
+        if (sa + sb == 0u) return total;
+        total += 2u * (sa + sb);
+        bool even = (s & 1u) == 0u;
+        a = even ? 2u * sa + sb : sa;
+        b = even ? sb : sa + 2u * sb;
+        s /= 2u;
     }
-    if (me >= push.nodes) return;
+    return total;
+}
+
+// Keeps the triangles of one object, as they are when the program builds it.
+void keep_triangle(uint me) {
+    Vectors store = Vectors(at(push.work, kStore));
+    for (uint k = 0u; k < 3u; k++) {
+        Words v = Words(at(push.vertices, index_of(me * 3u + k) * push.stride));
+        store.v[(push.to + me) * 3u + k] =
+            vec4(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]), uintBitsToFloat(v.w[2]), 1.0);
+    }
+}
+
+// Finds which object each placed object is. The list of objects is sorted by address.
+void find_object(uint me) {
+    Words instance = Words(at(push.instances, me * 64u));
+    uvec2 wanted = uvec2(instance.w[14], instance.w[15]);
+    Records objects = Records(at(push.work, kObjects));  // address, first triangle, count
+    uvec4 found = uvec4(0u);
+    uint low = 0u, high = push.objects;
+    while (low < high) {
+        uint middle = (low + high) / 2u;
+        uvec4 o = objects.v[middle];
+        if (o.xy == wanted) {
+            if ((instance.w[12] >> 24) != 0u) found = o;  // a mask of 0 switches it off
+            break;
+        }
+        if (o.y < wanted.y || (o.y == wanted.y && o.x < wanted.x)) low = middle + 1u;
+        else high = middle;
+    }
+    Records(at(push.work, kPlaced)).v[me] = uvec4(found.z, found.w, 0u, 0u);
+}
+
+// Decides where each placed object's triangles go, and how much work the next steps are.
+void count_all() {
+    Records placed = Records(at(push.work, kPlaced));
+    uint total = 0u;
+    for (uint i = 0u; i < push.count; i++) {
+        uvec4 p = placed.v[i];
+        if (p.y > kMaxScene - total) p.y = 0u;  // no room: left out
+        p.z = total;
+        total += p.y;
+        placed.v[i] = p;
+    }
+    uint nodes = nodes_of(total);
+    Records sizes = Records(push.work);
+    sizes.v[0] = uvec4((total + 63u) / 64u, 1u, 1u, total);
+    sizes.v[1] = uvec4((nodes + 63u) / 64u, 1u, 1u, nodes);
+    Vectors(push.scene).v[0] = vec4(float(nodes), 0.0, 0.0, 0.0);
+}
+
+// Writes one triangle of the scene where its object is placed.
+void place_triangle(uint me) {
+    Records sizes = Records(push.work);
+    if (me >= sizes.v[0].w) return;
+    Records placed = Records(at(push.work, kPlaced));
+    uint low = 0u, high = push.count;  // the last placed object that starts at or before me
+    while (high - low > 1u) {
+        uint middle = (low + high) / 2u;
+        if (placed.v[middle].z <= me) low = middle;
+        else high = middle;
+    }
+    uvec4 p = placed.v[low];
+    Words m = Words(at(push.instances, low * 64u));  // 3 rows of 4
+    Vectors store = Vectors(at(push.work, kStore));
+    Vectors scene = Vectors(push.scene);
+    uint corners = 1u + sizes.v[1].w * 2u;
+    for (uint k = 0u; k < 3u; k++) {
+        vec4 v = store.v[(p.x + me - p.z) * 3u + k];
+        vec3 moved;
+        for (uint row = 0u; row < 3u; row++)
+            moved[row] = dot(vec4(uintBitsToFloat(m.w[row * 4u]), uintBitsToFloat(m.w[row * 4u + 1u]),
+                                  uintBitsToFloat(m.w[row * 4u + 2u]),
+                                  uintBitsToFloat(m.w[row * 4u + 3u])), v);
+        scene.v[corners + me * 3u + k] = vec4(moved, 0.0);
+    }
+}
+
+void make_node(uint me) {
+    Records sizes = Records(push.work);
+    uint total = sizes.v[0].w, nodes = sizes.v[1].w;
+    if (me >= nodes) return;
     // Walk down from the top to find which triangles this node holds.
-    uint node = 0u, first = 0u, count = push.count;
+    uint node = 0u, first = 0u, count = total;
     while (node != me) {
-        uint right = uint(scene.v[1u + node * 2u].w);
-        uint half_count = count / 2u;
+        uint right = node + 1u + nodes_of(count / 2u);
         if (me < right) {
             node = node + 1u;
-            count = half_count;
+            count /= 2u;
         } else {
             node = right;
-            first += half_count;
-            count -= half_count;
+            first += count / 2u;
+            count -= count / 2u;
         }
     }
+    Vectors scene = Vectors(push.scene);
+    uint corners = 1u + nodes * 2u;
     vec3 lo = vec3(1e30), hi = vec3(-1e30);
     for (uint i = corners + first * 3u; i < corners + (first + count) * 3u; i++) {
         lo = min(lo, scene.v[i].xyz);
         hi = max(hi, scene.v[i].xyz);
     }
     vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
-    scene.v[1u + me * 2u].xyz = lo - extra;
-    scene.v[2u + me * 2u].xyz = hi + extra;
+    bool leaf = count <= kLeaf;
+    float a = float(leaf ? first : me + 1u + nodes_of(count / 2u));  // as in capture.cpp
+    scene.v[1u + me * 2u] = vec4(lo - extra, a);
+    scene.v[2u + me * 2u] = vec4(hi + extra, leaf ? float(count) : 0.0);
+}
+
+void main() {
+    uint me = gl_GlobalInvocationID.x;
+    if (push.step == 0u) { if (me < push.count) keep_triangle(me); }
+    else if (push.step == 1u) { if (me < push.count) find_object(me); }
+    else if (push.step == 2u) { if (me == 0u) count_all(); }
+    else if (push.step == 3u) place_triangle(me);
+    else make_node(me);
 }

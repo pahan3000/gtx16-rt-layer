@@ -19,7 +19,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
    objects. Triangles in graphics card memory are copied out; rays see them from the next submission on.
    Both a Vulkan and a DirectX 12 test trace rays and check the answers.
    Experiment: `GTX16_GPU_BUILD=1` builds the tree on the graphics card, so rays see it at once. It handles
-   only one object so far. The test `.bat` files run it too.
+   up to 4096 placed objects and 65536 triangles. The test `.bat` files run it too.
 5. Use it with a real program.
 6. Less memory, more speed.
 
