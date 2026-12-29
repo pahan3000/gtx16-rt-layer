@@ -20,6 +20,8 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
    Both a Vulkan and a DirectX 12 test trace rays and check the answers.
    Experiment: `GTX16_GPU_BUILD=1` builds the tree on the graphics card, so rays see it at once. It handles
    up to 4096 placed objects and 65536 triangles. The test `.bat` files run it too.
+   `GTX16_SKIP_DRIVER=1` with it also skips the driver's own build. Only for programs that trace with ray
+   queries alone: with ray tracing pipelines it can crash.
 5. Use it with a real program.
 6. Less memory, more speed.
 

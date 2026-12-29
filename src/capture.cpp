@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Watched functions.
@@ -125,6 +126,8 @@ struct Capture {
     FIELD(CreateQueryPool) FIELD(DestroyQueryPool) FIELD(CmdResetQueryPool)
     FIELD(CmdWriteTimestamp) FIELD(GetQueryPoolResults)
 #undef FIELD
+    std::unordered_set<VkAccelerationStructureKHR> unbuilt;  // the driver never built these
+    bool skip_said = false;
     std::unordered_map<VkCommandBuffer, Times> times;
     float tick = 0;  // nanoseconds per timestamp
     VkPipeline builder = VK_NULL_HANDLE;  // builds on the GPU; only with GTX16_GPU_BUILD=1
@@ -459,6 +462,13 @@ void stage(Capture &c, VkCommandBuffer cmd, Build &build) {
 
 bool gpu_mode() {
     const char *on = std::getenv("GTX16_GPU_BUILD");
+    return on && *on == '1';
+}
+
+// GTX16_SKIP_DRIVER=1, only with the GPU build: leave out the driver's own builds, which our
+// rays do not use. NOT safe for programs that also use ray tracing pipelines.
+bool skip_mode() {
+    const char *on = std::getenv("GTX16_SKIP_DRIVER");
     return on && *on == '1';
 }
 
@@ -873,6 +883,7 @@ HOOK(void, DestroyAccelerationStructureKHR)(VkDevice device, VkAccelerationStruc
         std::lock_guard<std::mutex> guard(c.lock);
         c.meshes.erase(object);
         c.kept.erase(object);
+        c.unbuilt.erase(object);
         for (auto i = c.objects.begin(); i != c.objects.end();)
             i = i->second == object ? c.objects.erase(i) : std::next(i);
     }
@@ -892,6 +903,11 @@ HOOK(void, CmdCopyAccelerationStructureKHR)(VkCommandBuffer cmd,
             const Kept shared = kept->second;
             c.kept[info->dst] = shared;
         }
+        if (c.unbuilt.count(info->src)) {  // the driver has nothing to copy
+            c.unbuilt.insert(info->dst);
+            return;
+        }
+        c.unbuilt.erase(info->dst);
     }
     c.CmdCopyAccelerationStructureKHR(cmd, info);
 }
@@ -899,6 +915,9 @@ HOOK(void, CmdBuildAccelerationStructuresKHR)(
     VkCommandBuffer cmd, uint32_t count, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
     const VkAccelerationStructureBuildRangeInfoKHR *const *ranges) {
     Capture &c = of(cmd);
+    // What the driver still has to build.
+    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> left;
+    std::vector<const VkAccelerationStructureBuildRangeInfoKHR *> left_ranges;
     for (uint32_t i = 0; i < count; i++) {
         const bool top = infos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         Build build{top ? Build::Scene : Build::Object};
@@ -920,17 +939,33 @@ HOOK(void, CmdBuildAccelerationStructuresKHR)(
                 gpu_scene(c, cmd, build);
             else
                 gpu_object(c, cmd, build);
+            // A program that wants to compact an object asks the driver how big it is, so
+            // the driver has to build that one.
+            if (skip_mode() &&
+                !(infos[i].flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR)) {
+                c.unbuilt.insert(build.to);
+                if (!c.skip_said) c.log("the driver's own builds are skipped");
+                c.skip_said = true;
+            } else {
+                c.unbuilt.erase(build.to);
+                left.push_back(infos[i]);
+                left_ranges.push_back(ranges[i]);
+            }
             continue;
         }
         stage(c, cmd, build);
         c.builds[cmd].push_back(std::move(build));
+        left.push_back(infos[i]);
+        left_ranges.push_back(ranges[i]);
     }
+    if (left.empty()) return;
     Times *timed;
     {
         std::lock_guard<std::mutex> guard(c.lock);
         timed = time_start(c, cmd, kDriver);
     }
-    c.CmdBuildAccelerationStructuresKHR(cmd, count, infos, ranges);
+    c.CmdBuildAccelerationStructuresKHR(cmd, (uint32_t)left.size(), left.data(),
+                                        left_ranges.data());
     std::lock_guard<std::mutex> guard(c.lock);
     time_end(c, cmd, timed);
 }

@@ -24,6 +24,12 @@ set "GTX16_TIMES=1"
 set "GTX16_LOG=%~dp0logs\gtx16_layer_gpu.log"
 del logs\gtx16_layer_gpu.log 2>nul
 gtx16_test.exe > logs\gtx16_test_gpu.txt 2>&1
+rem And once more, without the driver's own build.
+set "GTX16_SKIP_DRIVER=1"
+set "GTX16_LOG=%~dp0logs\gtx16_layer_skip.log"
+del logs\gtx16_layer_skip.log 2>nul
+gtx16_test.exe > logs\gtx16_test_skip.txt 2>&1
+set "GTX16_SKIP_DRIVER="
 set "GTX16_GPU_BUILD="
 set "GTX16_TIMES="
 if defined ADMIN reg delete "%KEY%" /v "%~dp0gtx16_layer.json" /f >nul
@@ -32,6 +38,10 @@ echo.
 echo Built on the graphics card:
 type logs\gtx16_test_gpu.txt
 findstr /c:"build times" logs\gtx16_layer_gpu.log
+echo.
+echo Without the driver's own build:
+type logs\gtx16_test_skip.txt
+findstr /c:"build times" logs\gtx16_layer_skip.log
 echo.
 if exist logs\gtx16_layer.log (type logs\gtx16_layer.log) else (echo No layer log was written.)
 echo.
