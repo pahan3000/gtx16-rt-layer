@@ -75,6 +75,7 @@ $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
 $env:GTX16_TRIANGLE = '1'
 $gpuBuild = Read-Host 'Use GPU BVH builder? (Y/n; n tests the CPU fallback)'
 $env:GTX16_GPU_BUILD = if ($gpuBuild -match '^(n|no)$') { '0' } else { '1' }
+$env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # DXVK shows NVIDIA cards as AMD by default, and games then pick shaders this card cannot run.
 # Not done for Easy Anti-Cheat games.
 if (-not $eac) { $env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False' }

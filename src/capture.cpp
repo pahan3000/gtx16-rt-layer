@@ -1187,6 +1187,10 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
              c->BindBufferMemory(device, c->scene_buffer, c->scene_memory, 0) == VK_SUCCESS &&
              c->MapMemory(device, c->scene_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS;
         if (ok) {
+            const uint32_t type = allocate.memoryTypeIndex;
+            c->log("GPU scene buffer: %.1f MiB, memory type %u, heap %u, flags 0x%x",
+                   double(need.size) / (1024.0 * 1024.0), type,
+                   memory.memoryTypes[type].heapIndex, memory.memoryTypes[type].propertyFlags);
             c->scene = (float *)p;
             c->scene[0] = 0;  // no triangles yet: every ray misses
             VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -1247,6 +1251,9 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
                    c->BindBufferMemory(device, c->work_buffer, c->work_memory, 0) == VK_SUCCESS;
         }
         if (made) {
+            c->log("GPU work buffer: %.1f MiB, memory type %u, heap %u, flags 0x%x",
+                   double(need.size) / (1024.0 * 1024.0), type,
+                   memory.memoryTypes[type].heapIndex, memory.memoryTypes[type].propertyFlags);
             VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
             where.buffer = c->work_buffer;
             c->work = c->GetBufferDeviceAddress(device, &where);
