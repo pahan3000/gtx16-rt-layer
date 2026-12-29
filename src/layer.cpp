@@ -1,6 +1,8 @@
-// Stage 1: a Vulkan layer that changes nothing and only writes a log.
+// Stage 3: report VK_KHR_ray_query on GPUs without it; every ray query answers "no hit".
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+
+#include "rayquery.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -44,6 +46,10 @@ struct DeviceData {
     PFN_vkGetDeviceProcAddr gdpa;
     PFN_vkDestroyDevice destroy;
     PFN_vkCreateShaderModule create_shader;
+    PFN_vkCreateComputePipelines create_compute;
+    PFN_vkCreateGraphicsPipelines create_graphics;
+    PFN_vkCreateRayTracingPipelinesKHR create_ray_tracing;
+    bool fake = false;  // this device was given our fake ray query
     unsigned shaders = 0;
     unsigned ray_query_shaders = 0;
 };
@@ -65,6 +71,122 @@ bool uses_ray_query(const uint32_t *code, size_t bytes) {
         i += count;
     }
     return false;
+}
+
+// True if we must pretend that this GPU has ray query.
+// GTX16_FORCE=1 also does it on GPUs that have it (for testing).
+bool needs_fake(const InstanceData &data, VkPhysicalDevice gpu) {
+    uint32_t n = 0;
+    data.enum_ext(gpu, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    data.enum_ext(gpu, nullptr, &n, exts.data());
+    bool query = false, pipeline = false, structure = false;
+    for (const auto &e : exts) {
+        query |= !std::strcmp(e.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        pipeline |= !std::strcmp(e.extensionName, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+        structure |= !std::strcmp(e.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    }
+    const char *force = std::getenv("GTX16_FORCE");
+    return pipeline && structure && (!query || (force && *force == '1'));
+}
+
+InstanceData instance_of(VkPhysicalDevice gpu) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return g_instances[key(gpu)];
+}
+
+InstanceData instance_of_handle(VkInstance instance) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return g_instances[key(instance)];
+}
+
+DeviceData device_of(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return g_devices[key(device)];
+}
+
+void count_rewrite(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    const unsigned n = ++g_devices[key(device)].ray_query_shaders;
+    if (n <= 20 || n % 100 == 0) logf("ray query shader rewritten (%u so far)", n);
+}
+
+// Some programs put the shader code inside the pipeline instead of a shader module.
+// This swaps in the new code for one call and puts the old code back afterwards.
+struct InlineShaders {
+    struct Saved {
+        VkShaderModuleCreateInfo *info;
+        const uint32_t *code;
+        size_t size;
+    };
+    std::vector<Saved> saved;
+    std::vector<std::vector<uint32_t>> code;
+
+    void patch(VkDevice device, const VkPipelineShaderStageCreateInfo &stage) {
+        for (auto *s = (const VkBaseInStructure *)stage.pNext; s; s = s->pNext) {
+            if (s->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) continue;
+            auto *info = (VkShaderModuleCreateInfo *)s;
+            std::vector<uint32_t> changed;
+            if (!remove_ray_query(info->pCode, info->codeSize, changed)) continue;
+            saved.push_back({info, info->pCode, info->codeSize});
+            code.push_back(std::move(changed));
+            info->pCode = code.back().data();  // moving the outer vector keeps this address
+            info->codeSize = code.back().size() * 4;
+            count_rewrite(device);
+        }
+    }
+    ~InlineShaders() {
+        for (size_t i = saved.size(); i--;) {
+            saved[i].info->pCode = saved[i].code;
+            saved[i].info->codeSize = saved[i].size;
+        }
+    }
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
+    VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo *infos,
+    const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    const DeviceData data = device_of(device);
+    InlineShaders shaders;
+    if (data.fake)
+        for (uint32_t i = 0; i < count; i++) shaders.patch(device, infos[i].stage);
+    return data.create_compute(device, cache, count, infos, alloc, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo *infos,
+    const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    const DeviceData data = device_of(device);
+    InlineShaders shaders;
+    if (data.fake)
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t j = 0; infos[i].pStages && j < infos[i].stageCount; j++)
+                shaders.patch(device, infos[i].pStages[j]);
+    return data.create_graphics(device, cache, count, infos, alloc, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateRayTracingPipelinesKHR(
+    VkDevice device, VkDeferredOperationKHR deferred, VkPipelineCache cache, uint32_t count,
+    const VkRayTracingPipelineCreateInfoKHR *infos, const VkAllocationCallbacks *alloc,
+    VkPipeline *out) {
+    const DeviceData data = device_of(device);
+    // With a deferred operation the driver reads the code later, so it cannot be swapped here.
+    InlineShaders shaders;
+    if (data.fake && !deferred)
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t j = 0; j < infos[i].stageCount; j++)
+                shaders.patch(device, infos[i].pStages[j]);
+    return data.create_ray_tracing(device, deferred, cache, count, infos, alloc, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice gpu,
+                                                      VkPhysicalDeviceFeatures2 *features) {
+    const InstanceData data = instance_of(gpu);
+    data.features2(gpu, features);
+    if (!needs_fake(data, gpu)) return;
+    for (auto *s = (VkBaseOutStructure *)features->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+            ((VkPhysicalDeviceRayQueryFeaturesKHR *)s)->rayQuery = VK_TRUE;
 }
 
 void log_gpu(const InstanceData &data, VkPhysicalDevice gpu) {
@@ -184,7 +306,35 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     for (uint32_t i = 0; i < info->enabledExtensionCount; i++)
         logf("  %s", info->ppEnabledExtensionNames[i]);
 
-    VkResult result = create(gpu, info, alloc, out);
+    // The driver does not know our fake extension: take it out of the request.
+    VkDeviceCreateInfo changed = *info;
+    std::vector<const char *> names;
+    bool fake = false;
+    const bool can_fake = needs_fake(inst, gpu);
+    for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+        if (can_fake && !std::strcmp(info->ppEnabledExtensionNames[i], VK_KHR_RAY_QUERY_EXTENSION_NAME))
+            fake = true;
+        else
+            names.push_back(info->ppEnabledExtensionNames[i]);
+    }
+    VkBaseOutStructure *before = nullptr, *removed = nullptr;
+    if (fake) {
+        changed.enabledExtensionCount = (uint32_t)names.size();
+        changed.ppEnabledExtensionNames = names.data();
+        for (auto *s = (VkBaseOutStructure *)changed.pNext, *prev = (VkBaseOutStructure *)nullptr; s;
+             prev = s, s = s->pNext) {
+            if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR) continue;
+            before = prev;
+            removed = s;
+            if (prev) prev->pNext = s->pNext;
+            else changed.pNext = s->pNext;
+            break;
+        }
+        logf("ray query: faked (every ray misses)");
+    }
+
+    VkResult result = create(gpu, &changed, alloc, out);
+    if (before) before->pNext = removed;  // give the program its list back
     logf("vkCreateDevice result: %d", (int)result);
     if (result != VK_SUCCESS) return result;
 
@@ -192,6 +342,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     data.gdpa = gdpa;
     data.destroy = (PFN_vkDestroyDevice)gdpa(*out, "vkDestroyDevice");
     data.create_shader = (PFN_vkCreateShaderModule)gdpa(*out, "vkCreateShaderModule");
+    data.create_compute = (PFN_vkCreateComputePipelines)gdpa(*out, "vkCreateComputePipelines");
+    data.create_graphics = (PFN_vkCreateGraphicsPipelines)gdpa(*out, "vkCreateGraphicsPipelines");
+    data.create_ray_tracing =
+        (PFN_vkCreateRayTracingPipelinesKHR)gdpa(*out, "vkCreateRayTracingPipelinesKHR");
+    data.fake = fake;
     std::lock_guard<std::mutex> guard(g_lock);
     g_devices[key(*out)] = data;
     return result;
@@ -205,7 +360,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
         data = g_devices[key(device)];
         g_devices.erase(key(device));
     }
-    logf("device destroyed (shader modules: %u, with ray query: %u)", data.shaders,
+    logf("device destroyed (shader modules: %u, ray query shaders rewritten: %u)", data.shaders,
          data.ray_query_shaders);
     data.destroy(device, alloc);
 }
@@ -217,17 +372,25 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
     const bool ray = uses_ray_query(info->pCode, info->codeSize);
     PFN_vkCreateShaderModule next;
     unsigned number;
+    bool fake;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         DeviceData &data = g_devices[key(device)];
         next = data.create_shader;
         number = ++data.shaders;
-        if (ray) data.ray_query_shaders++;
+        fake = data.fake;
     }
     if (ray || number == 1)
         logf("shader module #%u: %u bytes, ray query: %s", number, (unsigned)info->codeSize,
              ray ? "YES" : "no");
-    return next(device, info, alloc, out);
+    std::vector<uint32_t> changed;
+    if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed))
+        return next(device, info, alloc, out);
+    count_rewrite(device);
+    VkShaderModuleCreateInfo copy = *info;
+    copy.pCode = changed.data();
+    copy.codeSize = changed.size() * 4;
+    return next(device, &copy, alloc, out);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceLayerProperties(uint32_t *count,
@@ -262,16 +425,34 @@ VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevi
         *count = 0;
         return VK_SUCCESS;
     }
-    PFN_vkEnumerateDeviceExtensionProperties next;
-    {
-        std::lock_guard<std::mutex> guard(g_lock);
-        next = g_instances[key(gpu)].enum_ext;
+    const InstanceData data = instance_of(gpu);
+    if (layer || !needs_fake(data, gpu)) return data.enum_ext(gpu, layer, count, props);
+
+    uint32_t n = 0;
+    VkResult result = data.enum_ext(gpu, nullptr, &n, nullptr);
+    if (result != VK_SUCCESS) return result;
+    std::vector<VkExtensionProperties> all(n);
+    result = data.enum_ext(gpu, nullptr, &n, all.data());
+    if (result != VK_SUCCESS) return result;
+    all.resize(n);
+    bool listed = false;
+    for (const auto &e : all)
+        listed |= !std::strcmp(e.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    if (!listed)
+        all.push_back({VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_RAY_QUERY_SPEC_VERSION});
+    const uint32_t total = (uint32_t)all.size();
+    if (!props) {
+        *count = total;
+        return VK_SUCCESS;
     }
-    return next(gpu, layer, count, props);
+    const uint32_t given = *count < total ? *count : total;
+    std::memcpy(props, all.data(), given * sizeof(*props));
+    *count = given;
+    return given < total ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 // The test program calls this to prove the layer is active.
-VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Stage() { return 1; }
+VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Stage() { return 3; }
 
 #define HOOK(name, fn) \
     if (!std::strcmp(wanted, name)) return (PFN_vkVoidFunction)fn
@@ -286,6 +467,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     HOOK("vkDestroyDevice", DestroyDevice);
     HOOK("vkCreateShaderModule", CreateShaderModule);
     HOOK("vkGtx16Stage", Gtx16Stage);
+    HOOK("vkCreateComputePipelines", CreateComputePipelines);
+    HOOK("vkCreateGraphicsPipelines", CreateGraphicsPipelines);
+    if (!std::strcmp(wanted, "vkCreateRayTracingPipelinesKHR"))
+        return next(device, wanted) ? (PFN_vkVoidFunction)CreateRayTracingPipelinesKHR : nullptr;
     return next(device, wanted);
 }
 
@@ -303,6 +488,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
     HOOK("vkDestroyDevice", DestroyDevice);
     HOOK("vkCreateShaderModule", CreateShaderModule);
     HOOK("vkGtx16Stage", Gtx16Stage);
+    if (!std::strcmp(wanted, "vkGetPhysicalDeviceFeatures2") ||
+        !std::strcmp(wanted, "vkGetPhysicalDeviceFeatures2KHR"))
+        return instance_of_handle(instance).features2 ? (PFN_vkVoidFunction)GetPhysicalDeviceFeatures2
+                                                      : nullptr;
     PFN_vkGetInstanceProcAddr next;
     {
         std::lock_guard<std::mutex> guard(g_lock);

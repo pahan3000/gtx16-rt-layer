@@ -3,7 +3,10 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
+
+#include "test_shader.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -72,6 +75,37 @@ int main() {
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    // Ask for ray query if it is offered (our layer offers it on GTX 16 cards).
+    auto vkEnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)gipa(
+        instance, "vkEnumerateDeviceExtensionProperties");
+    uint32_t count = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
+    std::vector<VkExtensionProperties> exts(count);
+    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, exts.data());
+    bool ray_query = false;
+    for (const auto &e : exts) ray_query |= !std::strcmp(e.extensionName, "VK_KHR_ray_query");
+    std::printf("Ray query offered: %s\n", ray_query ? "yes" : "NO");
+
+    const char *names[] = {"VK_KHR_acceleration_structure", "VK_KHR_ray_tracing_pipeline",
+                           "VK_KHR_deferred_host_operations", "VK_KHR_ray_query"};
+    VkPhysicalDeviceRayQueryFeaturesKHR rq{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    rq.rayQuery = VK_TRUE;
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, &rq};
+    rt.rayTracingPipeline = VK_TRUE;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rt};
+    as.accelerationStructure = VK_TRUE;
+    VkPhysicalDeviceBufferDeviceAddressFeatures address{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, &as};
+    address.bufferDeviceAddress = VK_TRUE;
+    if (ray_query) {
+        dci.pNext = &address;
+        dci.enabledExtensionCount = 4;
+        dci.ppEnabledExtensionNames = names;
+    }
+
     VkDevice device;
     if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS)
         return fail("could not create the device");
@@ -107,6 +141,51 @@ int main() {
         return fail("could not create the test shader");
 
     vkDestroyShaderModule(device, shader, nullptr);
+
+    // A shader that uses ray query must still be accepted by the driver.
+    if (ray_query) {
+#define D(name) auto name = (PFN_##name)vkGetDeviceProcAddr(device, #name)
+        D(vkCreateDescriptorSetLayout);
+        D(vkDestroyDescriptorSetLayout);
+        D(vkCreatePipelineLayout);
+        D(vkDestroyPipelineLayout);
+        D(vkCreateComputePipelines);
+        D(vkDestroyPipeline);
+        VkDescriptorSetLayoutBinding binding[2] = {
+            {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+        VkDescriptorSetLayoutCreateInfo set_info{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        set_info.bindingCount = 2;
+        set_info.pBindings = binding;
+        VkDescriptorSetLayout set;
+        if (vkCreateDescriptorSetLayout(device, &set_info, nullptr, &set) != VK_SUCCESS)
+            return fail("could not create the set layout");
+        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout_info.setLayoutCount = 1;
+        layout_info.pSetLayouts = &set;
+        VkPipelineLayout layout;
+        if (vkCreatePipelineLayout(device, &layout_info, nullptr, &layout) != VK_SUCCESS)
+            return fail("could not create the pipeline layout");
+        sci.codeSize = sizeof(kRayQueryShader);
+        sci.pCode = kRayQueryShader;
+        VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        pci.stage.pName = "main";
+        pci.layout = layout;
+        if (vkCreateShaderModule(device, &sci, nullptr, &pci.stage.module) != VK_SUCCESS)
+            return fail("could not create the ray query shader");
+        VkPipeline pipeline;
+        if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline) !=
+            VK_SUCCESS)
+            return fail("the driver rejected the ray query shader");
+        std::printf("Ray query shader accepted: yes\n");
+        vkDestroyPipeline(device, pipeline, nullptr);
+        vkDestroyShaderModule(device, pci.stage.module, nullptr);
+        vkDestroyPipelineLayout(device, layout, nullptr);
+        vkDestroyDescriptorSetLayout(device, set, nullptr);
+    }
     vkDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);
     if (!layer_active) return fail("Vulkan works, but the layer was not loaded");
