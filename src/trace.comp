@@ -2,13 +2,17 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 // Stage 4, step 3: the ray tracing code that the layer adds to a shader.
-// Returns (distance, u, v, hit) of the closest hit. For a hit it also gives
-// ids = (triangle, object, custom index, shader table offset) more.x = geometry, more.y = 1 if the
-// front side was hit, and the object's matrix: place = 3 rows object to world, 3 rows back.
+// One ray query. A search finds the next triangle in order of distance (then number), so
+// nothing but the last one found has to be kept: a see-through triangle stops the search, the
+// program looks at it, and the next search starts again behind it.
+// A hit is (distance, u, v, 1), ids = (triangle, object, custom index, shader table offset),
+// more = (geometry, 1 if the front side was hit) and the object's matrix: 3 rows object to
+// world, 3 rows back.
 
 // Each triangle is 4 vec4: three corners (w of the first: its number, w of the second: -1 if
-// its facing is turned around) and the other four. The matrices of the placed objects are at
-// a fixed place after the room for the triangles, 6 vec4 for each.// The BVH is in a buffer that the layer fills (src/capture.cpp):
+// its facing is turned around, w of the third: 1 opaque + 2 never culled + 4 * the object's
+// mask) and the other four. The matrices of the placed objects are at a fixed place after the
+// room for the triangles, 6 vec4 for each. The BVH is in a buffer that the layer fills (src/capture.cpp):
 // v[0].x = number of nodes (0: no scene), then 2 vec4 per node, then 4 vec4 per triangle.
 // After changing this file run: python3 scripts/make_trace.py
 layout(local_size_x = 1) in;
@@ -17,20 +21,56 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sc
 // The layer puts the real address here. No pointer variable, so no extra SPIR-V rules apply.
 #define scene Scene(where)
 
-vec4 gtx16_trace(vec3 origin, float tmin, vec3 dir, float tmax, out vec4 ids, out vec4 more,
-                 out vec4 place[6]) {
-    ids = vec4(0.0);
-    more = vec4(0.0);
-    for (int k = 0; k < 6; k++) place[k] = vec4(0.0);
+struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
+struct Query {
+    vec4 origin;  // w: tmin
+    vec4 dir;     // w: tmax
+    uvec4 info;   // ray flags, cull mask, last see-through triangle found, 1: search is over
+    float after;  // and its distance
+    Hit committed;
+    Hit candidate;
+};
+
+void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, vec3 dir, float tmax) {
+    Hit none;
+    none.hit = vec4(0.0);
+    none.ids = vec4(0.0);
+    none.more = vec4(0.0);
+    for (int k = 0; k < 6; k++) none.place[k] = vec4(0.0);
+    q.origin = vec4(origin, tmin);
+    q.dir = vec4(dir, tmax);
+    q.info = uvec4(flags, mask, 0u, 0u);
+    q.after = -1e38;
+    q.committed = none;
+    q.candidate = none;
+}
+
+void gtx16_end(inout Query q) { q.info.w = 1u; }
+
+void gtx16_confirm(inout Query q) {
+    q.committed = q.candidate;
+    q.committed.hit.w = 1.0;
+    if ((q.info.x & 4u) != 0u) q.info.w = 1u;  // the first hit is enough
+}
+
+// True: a see-through triangle is waiting in q.candidate. False: the search is over.
+bool gtx16_proceed(inout Query q) {
     uvec2 where = uvec2(0x11111111u, 0x22222222u);
     uint nodes = uint(scene.v[0].x);
-    if (nodes == 0u) return vec4(0.0);
+    uint flags = q.info.x;
+    if (q.info.w != 0u || nodes == 0u || (flags & 0x100u) != 0u) return false;
     uint corners = 1u + nodes * 2u;
+    vec3 origin = q.origin.xyz, dir = q.dir.xyz;
+    float tmin = q.origin.w, after = q.after;
+    uint last = q.info.z;
+    bool solid = q.committed.hit.w != 0.0;  // then only closer triangles count
+    float limit = solid ? q.committed.hit.x : q.dir.w;
     // Avoid dividing by zero for rays that run along an axis.
     vec3 inv = 1.0 / mix(dir, vec3(1e-20), lessThan(abs(dir), vec3(1e-20)));
-    vec4 best = vec4(0.0);
+    vec3 best = vec3(0.0);  // distance, u, v
     uint hit = 0u;
     float side = 0.0;
+    bool opaque = false;
     uint stack[32];
     int top = 0;
     stack[0] = 0u;
@@ -43,8 +83,8 @@ vec4 gtx16_trace(vec3 origin, float tmin, vec3 dir, float tmax, out vec4 ids, ou
         vec3 near = min(t0, t1);
         vec3 far = max(t0, t1);
         float enter = max(max(near.x, near.y), max(near.z, tmin));
-        float leave = min(min(far.x, far.y), min(far.z, tmax));
-        if (enter > leave) continue;  // the ray misses this box
+        float leave = min(min(far.x, far.y), min(far.z, limit));
+        if (enter > leave || leave < after) continue;  // the ray misses this box, or is past it
         uint first = uint(lo.w);
         uint count = uint(hi.w);
         if (count == 0u) {  // not a leaf: look at both children
@@ -62,28 +102,52 @@ vec4 gtx16_trace(vec3 origin, float tmin, vec3 dir, float tmax, out vec4 ids, ou
             if (abs(det) < 1e-12) continue;
             vec3 s = origin - a;
             float u = dot(s, p) / det;
-            vec3 q = cross(s, e1);
-            float v = dot(dir, q) / det;
-            float t = dot(e2, q) / det;
-            if (u < 0.0 || v < 0.0 || u + v > 1.0 || t < tmin || t > tmax) continue;
-            tmax = t;  // from now on only closer hits count
-            best = vec4(t, u, v, 1.0);
+            vec3 r = cross(s, e1);
+            float v = dot(dir, r) / det;
+            float t = dot(e2, r) / det;
+            if (u < 0.0 || v < 0.0 || u + v > 1.0 || t < tmin || t > limit) continue;
+            if (solid && t >= limit) continue;
+            if (t < after || (t == after && c <= last)) continue;  // offered before
+            if (hit != 0u && t == limit && c > hit) continue;
+            uint own = uint(scene.v[c + 2u].w);
+            if (((own >> 2u) & q.info.y & 0xffu) == 0u) continue;
+            bool full = (flags & 1u) != 0u || ((flags & 2u) == 0u && (own & 1u) != 0u);
+            if ((flags & (full ? 0x40u : 0x80u)) != 0u) continue;
+            float turned = det * scene.v[c + 1u].w;  // above 0: the front side
+            if ((own & 2u) == 0u && (flags & (turned > 0.0 ? 0x20u : 0x10u)) != 0u) continue;
+            limit = t;  // from now on only closer hits count
+            best = vec3(t, u, v);
             hit = c;
-            side = det * scene.v[c + 1u].w;
+            side = turned;
+            opaque = full;
         }
     }
-    if (best.w != 0.0) {
-        vec4 rest = scene.v[hit + 3u];
-        ids = vec4(scene.v[hit].w, rest.xyz);
-        more.x = rest.w;
-        more.y = side > 0.0 ? 1.0 : 0.0;
-        uint at = 1u + 1048576u * 6u + uint(rest.x) * 6u;  // as in capture.cpp
-        for (uint k = 0u; k < 6u; k++) place[k] = scene.v[at + k];
+    if (hit == 0u) {
+        q.info.w = 1u;
+        return false;
     }
-    return best;
+    vec4 rest = scene.v[hit + 3u];
+    Hit found;
+    found.hit = vec4(best, 0.0);  // w: 0 is also "a triangle" for a candidate
+    found.ids = vec4(scene.v[hit].w, rest.xyz);
+    found.more = vec4(rest.w, side > 0.0 ? 1.0 : 0.0, 0.0, 0.0);
+    uint at = 1u + 1048576u * 6u + uint(rest.x) * 6u;  // as in capture.cpp
+    for (uint k = 0u; k < 6u; k++) found.place[k] = scene.v[at + k];
+    if (opaque) {  // the closest one left, so nothing else can matter
+        found.hit.w = 1.0;
+        q.committed = found;
+        q.info.w = 1u;
+        return false;
+    }
+    q.candidate = found;
+    q.after = best.x;
+    q.info.z = hit;
+    return true;
 }
 
 void main() {
-    vec4 ids, more, place[6];
-    gtx16_trace(vec3(0.0), 0.0, vec3(1.0), 1.0, ids, more, place);
+    Query q;
+    gtx16_start(q, 0u, 0xffu, vec3(0.0), 0.0, vec3(1.0), 1.0);
+    while (gtx16_proceed(q)) gtx16_confirm(q);
+    gtx16_end(q);
 }

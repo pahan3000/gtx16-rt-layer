@@ -45,12 +45,15 @@ struct Memory {
 struct Geometry {
     VkAccelerationStructureGeometryTrianglesDataKHR data;
     VkAccelerationStructureBuildRangeInfoKHR range;
+    bool opaque;
 };
 struct Triangle {
     float p[3][3];
     uint32_t primitive, geometry;  // what the program calls this triangle
     uint32_t object, custom, offset;  // of the placed object; filled in for the scene
     float facing;  // -1: the placed object turns the facing around
+    bool opaque;
+    float how;     // for the scene: opaque, never culled and mask, as trace.comp reads them
 };
 using Mesh = std::shared_ptr<const std::vector<Triangle>>;  // the triangles of one object
 // The GPU copies what the CPU cannot see into one of these, for one build.
@@ -263,6 +266,7 @@ const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle>
             Triangle t{};
             t.primitive = i;
             t.geometry = number;
+            t.opaque = g.opaque;
             for (int k = 0; k < 3; k++)
                 std::memcpy(t.p[k], raw.data() + (index[i * 3 + k] - low) * d.vertexStride, 12);
             bool real = true;  // Vulkan uses NaN to switch a triangle off
@@ -389,6 +393,12 @@ void update_scene(Capture &c, const Build &build) {
             tris.push_back(moved(t, instance.transform.matrix));
             tris.back().object = i;
             tris.back().facing = facing;
+            const auto flags = instance.flags;
+            const bool opaque = flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR ? true
+                                : flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR ? false
+                                                                                      : t.opaque;
+            const bool both = flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            tris.back().how = float((opaque ? 1 : 0) + (both ? 2 : 0) + 4 * instance.mask);
             tris.back().custom = instance.instanceCustomIndex;
             tris.back().offset = instance.instanceShaderBindingTableRecordOffset;
         }
@@ -400,7 +410,7 @@ void update_scene(Capture &c, const Build &build) {
     for (const Triangle &t : tris) {
         for (int p = 0; p < 3; p++, corner += 4) {
             std::memcpy(corner, t.p[p], 12);
-            corner[3] = p == 0 ? (float)t.primitive : p == 1 ? t.facing : 0.0f;
+            corner[3] = p == 0 ? (float)t.primitive : p == 1 ? t.facing : t.how;
         }
         const float rest[4] = {(float)t.object, (float)t.custom, (float)t.offset, (float)t.geometry};
         std::memcpy(corner, rest, 16);
@@ -684,7 +694,7 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
         const Geometry &g = build.geometry[number];
         const auto &d = g.data;
         if (!g.range.primitiveCount) continue;
-        push.objects = number;  // in this step: which geometry
+        push.objects = number * 2 + g.opaque;  // in this step: which geometry, opaque
         push.vertices = d.vertexData.deviceAddress;
         push.count = g.range.primitiveCount;
         push.stride = (uint32_t)d.vertexStride;
@@ -1018,7 +1028,8 @@ HOOK(void, CmdBuildAccelerationStructuresKHR)(
         for (uint32_t j = 0; j < infos[i].geometryCount; j++) {
             const auto &g = infos[i].pGeometries ? infos[i].pGeometries[j] : *infos[i].ppGeometries[j];
             if (!top && g.geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
-                build.geometry.push_back({g.geometry.triangles, ranges[i][j]});
+                build.geometry.push_back({g.geometry.triangles, ranges[i][j],
+                                          (g.flags & VK_GEOMETRY_OPAQUE_BIT_KHR) != 0});
             } else if (top && g.geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
                 build.instances =
                     g.geometry.instances.data.deviceAddress + ranges[i][j].primitiveOffset;

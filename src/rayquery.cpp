@@ -14,11 +14,13 @@ enum : uint32_t {
     OpTypeVector = 23, OpTypeMatrix = 24, OpTypeStruct = 30, OpTypeFunction = 33, OpConstant = 43, OpConstantNull = 46,
     OpFunction = 54, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62,
     OpDecorate = 71, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpCopyObject = 83,
+    OpIAdd = 128, OpBitcast = 124,
     OpConvertFToU = 109, OpConvertFToS = 110, OpLabel = 248,
     OpTraceRay = 4445, OpTypeAccelerationStructure = 5341,
     OpTypeRayQuery = 4472, OpInitialize = 4473, OpTerminate = 4474, OpGenerate = 4475,
     OpConfirm = 4476, OpProceed = 4477, OpGetType = 4479, OpGetVertexPositions = 5340,
     OpGetFirst = 6016, OpGetT = 6018,
+    OpGetRayTMin = 6016, OpGetRayFlags = 6017, OpGetRayDirection = 6029, OpGetRayOrigin = 6030,
     OpGetFrontFace = 6025, OpGetObjectToWorld = 6031, OpGetWorldToObject = 6032,
     OpFOrdNotEqual = 182,
     OpGetCustomIndex = 6019, OpGetInstanceId = 6020, OpGetShaderOffset = 6021,
@@ -65,6 +67,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     if (!code || words < 5 || code[0] != 0x07230203u) return false;
 
     // First pass: is it needed, and what is already there?
+    uint32_t query_id = 0;
     bool uses = false, has_tracing_cap = false, has_tracing_ext = false;
     bool has_address_cap = false, has_address_ext = false;
     uint32_t ext_id = 0;
@@ -91,6 +94,8 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             k.insert(k.end(), w + 2, w + count);
             types[k] = w[1];
             if (op == OpTypeInt && count == 4) int_signed[w[1]] = w[3] != 0;
+        } else if (op == OpTypeRayQuery && count == 2) {
+            query_id = w[1];
         } else if (op == OpTypeMatrix && count == 4) {
             columns[w[1]] = w[2];
         } else if (op == OpConstant && count == 4) {
@@ -111,7 +116,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     Words lib_notes, lib_types, lib_globals, lib_body;
     std::unordered_map<uint32_t, uint32_t> moved;  // id in the library -> id here
     uint32_t lib_base = 0, float_type = 0, vec2_type = 0, vec4_type = 0;
-    uint32_t float_zero = 0, place_type = 0;
+    uint32_t float_zero = 0, uint_zero = 0, uint_type = 0, void_type = 0, bool_type = 0;
     const bool new_ext = triangle && !ext_id;
     if (triangle) {
         lib_base = bound;
@@ -121,6 +126,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             return found != moved.end() ? found->second : lib_base + lib_id;
         };
         if (ext_id) moved[kLibExt] = ext_id;
+        if (query_id) moved[kLibQueryType] = query_id;  // the program's query is our struct
         auto copy_lib = [&](const uint32_t *table, size_t size, bool globals) {
             for (size_t i = 0; i < size;) {
                 const uint32_t mask = table[i++], count = table[i] >> 16, op = table[i] & 0xffff;
@@ -166,13 +172,15 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         float_type = type_of({22, 32});
         vec2_type = type_of({OpTypeVector, float_type, 2});
         vec4_type = type_of({OpTypeVector, float_type, 4});
-        place_type = id(kLibPlaceType);
+        uint_type = type_of({OpTypeInt, 32, 0});
+        void_type = type_of({OpTypeVoid});
+        bool_type = type_of({20 /* OpTypeBool */});
     }
 
     Words head(code, code + 5), hoisted, rest, constants, body;
     std::unordered_map<uint32_t, uint32_t> zero_of;  // type id -> "all zero" constant id
     std::set<uint32_t> dropped;
-    uint32_t query_type = 0, vars[7] = {};
+    uint32_t query_type = 0, vars[7] = {};  // [0]: a copy of the query
     bool in_functions = false, extension_added = false, import_added = false, types_started = false;
     bool need_vars = false;
 
@@ -219,10 +227,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             hoisted.insert(hoisted.end(), w, w + count);  // declared first, so our code can use them
         } else if (op == OpTypeRayQuery && count == 2) {
             query_type = w[1];
-            if (triangle)
-                emit(to, OpTypeStruct, {w[1], vec4_type, vec4_type, vec4_type, place_type});  // as trace.comp gives
-            else
-                emit(to, OpTypeStruct, {w[1]});  // an empty struct keeps variables valid
+            if (!triangle) emit(to, OpTypeStruct, {w[1]});  // an empty struct keeps variables valid
         } else if (op == OpFunction) {
             need_vars = triangle;
             keep();
@@ -235,27 +240,43 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             need_vars = false;
         } else if (op == OpLoad && count >= 4 && scenes.count(w[2])) {
             dropped.insert(w[2]);  // the scene is not read any more
-        } else if (op == OpInitialize && count == 9) {
-            if (triangle) {
-                const uint32_t args[4] = {w[5], w[6], w[7], w[8]};
-                for (int k = 0; k < 4; k++) emit(to, OpStore, {vars[k], args[k]});
-                const uint32_t hit = bound++, state = bound++;
-                emit(to, OpFunctionCall, {vec4_type, hit, lib_base + kLibFunction, vars[0], vars[1],
-                                          vars[2], vars[3], vars[4], vars[5],
-                                          vars[6]});
-                const uint32_t ids = bound++, more = bound++, place = bound++;
-                emit(to, OpLoad, {vec4_type, ids, vars[4]});
-                emit(to, OpLoad, {vec4_type, more, vars[5]});
-                emit(to, OpLoad, {place_type, place, vars[6]});
-                emit(to, OpCompositeConstruct, {query_type, state, hit, ids, more, place});
-                emit(to, OpStore, {w[1], state});
+        } else if (triangle && op == OpInitialize && count == 9) {
+            // Our functions work on a copy, as the program may keep its query anywhere.
+            for (int k = 1; k < 7; k++) {
+                uint32_t value = w[k + 2];
+                if (k < 3) {  // flags and mask may be signed numbers
+                    if (!uint_zero) {
+                        uint_zero = bound++;
+                        emit(constants, OpConstant, {uint_type, uint_zero, 0});
+                    }
+                    value = bound++;
+                    emit(to, OpIAdd, {uint_type, value, w[k + 2], uint_zero});
+                }
+                emit(to, OpStore, {vars[k], value});
             }
+            const uint32_t none = bound++, state = bound++;
+            emit(to, OpFunctionCall, {void_type, none, lib_base + kLibStart, vars[0], vars[1],
+                                      vars[2], vars[3], vars[4], vars[5], vars[6]});
+            emit(to, OpLoad, {query_type, state, vars[0]});
+            emit(to, OpStore, {w[1], state});
+        } else if (triangle && (op == OpProceed || op == OpConfirm || op == OpTerminate)) {
+            const bool proceed = op == OpProceed;
+            const uint32_t query = proceed ? w[3] : w[1];
+            const uint32_t before = bound++, state = bound++, result = proceed ? w[2] : bound++;
+            emit(to, OpLoad, {query_type, before, query});
+            emit(to, OpStore, {vars[0], before});
+            const uint32_t function = proceed ? kLibProceed : op == OpConfirm ? kLibConfirm : kLibEnd;
+            emit(to, OpFunctionCall,
+                 {proceed ? bool_type : void_type, result, lib_base + function, vars[0]});
+            emit(to, OpLoad, {query_type, state, vars[0]});
+            emit(to, OpStore, {query, state});
         } else if (op == OpInitialize || op == OpTerminate || op == OpGenerate || op == OpConfirm) {
-            // nothing to do without a real search
+            // nothing to do without a real search (and no boxes of the program's own yet)
         } else if (is_getter(op) && count >= 4) {
             const uint32_t type = w[1], id = w[2];
             const bool committed = count >= 5 && numbers.count(w[4]) && numbers[w[4]] == 1;
-            // Where in the state the value is: {which vec4, which part}.
+            const uint32_t which = committed ? 4 : 5;  // the hit in the query
+            // Where in the hit the value is: {which member, which part}.
             uint32_t member = 0, part_of = 0;
             bool known = true;
             switch (op) {
@@ -270,13 +291,29 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             case OpGetObjectToWorld: case OpGetWorldToObject: member = 3; break;
             default: known = false;
             }
-            if (triangle && committed && known) {
+            const bool of_ray = op == OpGetRayTMin || op == OpGetRayFlags ||
+                                op == OpGetRayDirection || op == OpGetRayOrigin;
+            if (triangle && (known || of_ray)) {
                 const uint32_t state = bound++;
                 emit(to, OpLoad, {query_type, state, w[3]});
                 auto part = [&](uint32_t result, uint32_t index) {
-                    emit(to, OpCompositeExtract, {float_type, result, state, member, index});
+                    emit(to, OpCompositeExtract, {float_type, result, state, which, member, index});
                 };
-                if (op == OpGetT) {
+                if (op == OpGetRayFlags) {
+                    const uint32_t flags = bound++;
+                    emit(to, OpCompositeExtract, {uint_type, flags, state, 2, 0});
+                    emit(to, int_signed[type] ? OpBitcast : OpCopyObject, {type, id, flags});
+                } else if (op == OpGetRayTMin) {
+                    emit(to, OpCompositeExtract, {float_type, id, state, 0, 3});
+                } else if (op == OpGetRayOrigin || op == OpGetRayDirection) {
+                    uint32_t value[3];
+                    for (uint32_t k = 0; k < 3; k++) {
+                        value[k] = bound++;
+                        emit(to, OpCompositeExtract,
+                             {float_type, value[k], state, op == OpGetRayOrigin ? 0u : 1u, k});
+                    }
+                    emit(to, OpCompositeConstruct, {type, id, value[0], value[1], value[2]});
+                } else if (op == OpGetT) {
                     part(id, 0);
                 } else if (op == OpGetBarycentrics) {
                     const uint32_t u = bound++, v = bound++;
@@ -300,7 +337,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                         for (uint32_t row = 0; row < 3; row++) {
                             value[row] = bound++;
                             emit(to, OpCompositeExtract,
-                                 {float_type, value[row], state, member, first + row, c});
+                                 {float_type, value[row], state, which, member, first + row, c});
                         }
                         column[c] = bound++;
                         emit(to, OpCompositeConstruct,

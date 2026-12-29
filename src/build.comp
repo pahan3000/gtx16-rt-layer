@@ -58,7 +58,8 @@ void keep_triangle(uint me) {
     Vectors store = Vectors(at(push.work, kStore));
     for (uint k = 0u; k < 3u; k++) {
         Words v = Words(at(push.vertices, index_of(me * 3u + k) * push.stride));
-        // w keeps the triangle's number and its geometry (in push.objects for this step).
+        // w keeps the triangle's number and, in the second, its geometry
+        // times 2, plus 1 if opaque (in push.objects for this step).
         float own = k == 0u ? float(me) : float(push.objects);
         store.v[(push.to + me) * 3u + k] =
             vec4(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]), uintBitsToFloat(v.w[2]), own);
@@ -229,10 +230,13 @@ void place_triangle(uint me) {
     Vectors scene = Vectors(push.scene);
     uint corners = 1u + sizes.v[1].w * 2u;
     Words m = Words(at(push.instances, object * 64u));
+    uint geometry = uint(own.y), flags = m.w[13] >> 24;
+    bool opaque = (flags & 4u) != 0u || ((flags & 8u) == 0u && (geometry & 1u) != 0u);
+    float how = float((opaque ? 1u : 0u) + (flags & 1u) * 2u + 4u * (m.w[12] >> 24));
     for (uint k = 0u; k < 3u; k++) scene.v[corners + me * 4u + k] =
-        vec4(c[k], k == 0u ? own.x : k == 1u ? facing_of(m) : 0.0);
+        vec4(c[k], k == 0u ? own.x : k == 1u ? facing_of(m) : how);
     scene.v[corners + me * 4u + 3u] = vec4(float(object), float(m.w[12] & 0xffffffu),
-                                           float(m.w[13] & 0xffffffu), own.y);
+                                           float(m.w[13] & 0xffffffu), float(geometry >> 1u));
 }
 
 void make_node(uint me) {

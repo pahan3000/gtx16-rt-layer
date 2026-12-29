@@ -25,19 +25,21 @@ for line in text.splitlines():
         order.insert(1 if typed else 0, result)
     mask = sum(1 << (k + 1) for k, a in enumerate(order) if a.startswith("%"))
     # The mask has 32 bits. Only long constant lists may be longer: all their words are ids.
-    assert n <= 32 or name == "OpConstantComposite", name
+    assert n <= 32 or name in ("OpConstantComposite", "OpName"), name  # names are not copied
     mask &= 0xffffffff
     ins.append((name, words[i:i + n], mask, result))
     i += n
 
 entry = next(w[2] for name, w, _, _ in ins if name == "OpEntryPoint")
 ext = next(w[1] for name, w, _, _ in ins if name == "OpExtInstImport")
-globals_, body, notes, state = [], [], [], None
+# The functions of the shader by name ("OpName %4 \"gtx16_end(...\"").
+named = {int(i): n for i, n in re.findall(r'OpName %(\d+) "(gtx16_\w+)\(', text)}
+globals_, body, notes, state, functions = [], [], [], None, {}
 for name, w, mask, _ in ins:
     if name == "OpFunction":
         state = "main" if w[2] == entry else "lib"
         if state == "lib":
-            function, function_type = w[2], w[4]
+            functions[named[w[2]]] = (w[2], w[4])
     if name in ("OpDecorate", "OpMemberDecorate"):
         notes.append((w, mask))
     if state is None and name.startswith(("OpType", "OpConstant")):
@@ -47,11 +49,11 @@ for name, w, mask, _ in ins:
     if name == "OpFunctionEnd":
         state = "done"
 
-# Parameter types of the function, so the caller can make matching variables.
-params = next(w[3:] for w, _ in globals_ if w[0] & 0xffff == 33 and w[1] == function_type)
-
-# The type of the last parameter (the object's matrix), so the caller can keep it.
-pointed = next(w[3] for w, _ in globals_ if w[0] & 0xffff == 32 and w[1] == params[-1])
+# Parameter types of the start function, so the caller can make matching variables. The first
+# points to the query.
+start_type = functions["gtx16_start"][1]
+params = next(w[3:] for w, _ in globals_ if w[0] & 0xffff == 33 and w[1] == start_type)
+query = next(w[3] for w, _ in globals_ if w[0] & 0xffff == 32 and w[1] == params[0])
 
 # Only the notes about our types are needed.
 type_ids = {w[1] for w, _ in globals_ if w[0] & 0xffff in (29, 30, 32)}
@@ -69,7 +71,8 @@ with open(os.path.join(root, "src/trace_lib.h"), "w", newline="\n") as f:
             "#pragma once\n#include <cstdint>\n\n")
     f.write("static const uint32_t kLibBound = %d;\n" % words[3])
     f.write("static const uint32_t kLibExt = %d;\n" % ext)
-    f.write("static const uint32_t kLibFunction = %d;\n" % function)
-    f.write("static const uint32_t kLibParams[%d] = {%s};\n" % (len(params), ", ".join(map(str, params))))
-    f.write("static const uint32_t kLibPlaceType = %d;\n\n" % pointed)
+    for key in ("start", "proceed", "confirm", "end"):
+        f.write("static const uint32_t kLib%s = %d;\n" % (key.title(), functions["gtx16_" + key][0]))
+    f.write("static const uint32_t kLibQueryType = %d;\n" % query)
+    f.write("static const uint32_t kLibParams[%d] = {%s};\n\n" % (len(params), ", ".join(map(str, params))))
     f.write(table("kLibNotes", notes) + "\n" + table("kLibGlobals", globals_) + "\n" + table("kLibBody", body))

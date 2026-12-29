@@ -82,7 +82,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     D(vkQueueSubmit); D(vkQueueWaitIdle);
 #define OK(call) if ((call) != VK_SUCCESS) return fail("BVH test: " #call)
 
-    const VkDeviceSize size = 2304 * 4 * sizeof(float);  // nine results per ray
+    const VkDeviceSize size = 3072 * 4 * sizeof(float);  // twelve results per ray
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -105,7 +105,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     OK(vkBindBufferMemory(device, buffer, memory, 0));
     float *data = nullptr;
     OK(vkMapMemory(device, memory, 0, size, 0, (void **)&data));
-    for (int i = 0; i < 2304 * 4; i++) data[i] = -1.0f;
+    for (int i = 0; i < 3072 * 4; i++) data[i] = -1.0f;
 
     VkDescriptorPoolSize pool_size[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
                                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
@@ -206,6 +206,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
             list.data.deviceAddress = instance_at;
         }
     }
+    geometry[2].flags = VK_GEOMETRY_OPAQUE_BIT_KHR;  // the second part of object 2 is solid
     const int first_geometry[3] = {0, 1, 3};
     for (int i = 0; i < 3; i++) {
         builds[i] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
@@ -302,7 +303,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         if (!together) OK(vkQueueSubmit(queue, 1, &first, VK_NULL_HANDLE));
         OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
-        int right = 0, hits = 0, named = 0, sided = 0, placed = 0;
+        int right = 0, hits = 0, named = 0, sided = 0, placed = 0, through = 0, culled = 0;
         for (int i = 0; i < 256; i++) {
             float t, u, v;
             int which = 0;
@@ -338,6 +339,38 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
                     same &= std::fabs(round - (hit && r == k ? 1.0f : 0.0f)) < 0.001f;
                 }
             placed += same;
+            {
+                // See-through: solid triangles and every third other one stop the ray.
+                float st = 0, su = 0, sv = 0, sdet = 0;
+                int stop = 0;
+                const bool found = expected(i, shift, &st, &su, &sv, &stop, &sdet, [&](int n, double) {
+                    const int object = n >= (int)half;
+                    const int triangle = n - object * (int)half;
+                    if (object && triangle >= (int)cut) return true;
+                    return triangle % 3 == 0;
+                });
+                const float *got = data + (2304 + i * 2) * 4;
+                float wanted[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (found) {
+                    const int object = stop >= (int)half;
+                    int triangle = stop - object * (int)half;
+                    const int part = object && triangle >= (int)cut;
+                    if (part) triangle -= cut;
+                    const float all[8] = {st, su, sv, 1, (float)triangle, (float)object, (float)part,
+                                          (object ? sdet : -sdet) > 0 ? 1.0f : 0.0f};
+                    std::memcpy(wanted, all, sizeof(all));
+                }
+                bool same = true;
+                for (int k = 0; k < 8; k++) same &= std::fabs(got[k] - wanted[k]) < 0.001f;
+                through += same;
+                // Back sides ignored.
+                float ct = 0;
+                if (!expected(i, shift, &ct, &su, &sv, &stop, nullptr, [&](int n, double d) {
+                        return (n >= (int)half ? d : -d) > 0;
+                    }))
+                    ct = 0;
+                culled += std::fabs(data[(2816 + i) * 4] - ct) < 0.001f;
+            }
             const float *r = data + i * 4;
             if (!hit) t = u = v = 0;
             right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&
@@ -349,7 +382,9 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         std::printf("  names the right triangle and object: %d of 256\n", named);
         std::printf("  right side of the triangle: %d of 256, object's position and rotation: %d of 256\n",
                     sided, placed);
-        wrong += 1024 - right - named - sided - placed;
+        std::printf("  through see-through triangles: %d of 256, back sides ignored: %d of 256\n",
+                    through, culled);
+        wrong += 1536 - right - named - sided - placed - through - culled;
     }
 
     vkDestroyCommandPool(device, commands, nullptr);

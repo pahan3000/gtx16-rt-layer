@@ -2,7 +2,9 @@
 #extension GL_EXT_ray_query : require
 // The test's shader: 256 rays in a 16 x 16 grid, using ray query. For each ray it writes
 // (t, u, v, hit), then (triangle, object, custom index, shader table offset), then (geometry, front side),
-// then 6 vec4 for each ray: the rows of the object's matrix and of the matrix back.
+// then 6 vec4 for each ray: the rows of the object's matrix and of the matrix back,
+// then 2 vec4 for each ray that goes through see-through triangles, and 1 for each ray that
+// ignores back sides.
 // After changing this file run:
 //   glslangValidator --target-env vulkan1.2 --vn kRayQueryShader src/test.comp -o src/test_shader.h
 layout(local_size_x = 64) in;
@@ -35,6 +37,32 @@ void main() {
     } else {
         for (uint r = 0u; r < 6u; r++) result.v[768u + i * 6u + r] = vec4(0.0);
     }
+    // Now with see-through triangles: this "program" lets every third one stop the ray.
+    rayQueryEXT s;
+    rayQueryInitializeEXT(s, scene, gl_RayFlagsNoneEXT, 0xff, origin, 0.001, vec3(0.0, 0.0, 1.0),
+                          100.0);
+    while (rayQueryProceedEXT(s))
+        if (rayQueryGetIntersectionTypeEXT(s, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+            rayQueryGetIntersectionPrimitiveIndexEXT(s, false) % 3 == 0)
+            rayQueryConfirmIntersectionEXT(s);
+    vec4 through = vec4(0.0), which = vec4(0.0);
+    if (rayQueryGetIntersectionTypeEXT(s, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        through = vec4(rayQueryGetIntersectionTEXT(s, true),
+                       rayQueryGetIntersectionBarycentricsEXT(s, true), 1.0);
+        which = vec4(float(rayQueryGetIntersectionPrimitiveIndexEXT(s, true)),
+                     float(rayQueryGetIntersectionInstanceIdEXT(s, true)),
+                     float(rayQueryGetIntersectionGeometryIndexEXT(s, true)),
+                     float(rayQueryGetIntersectionFrontFaceEXT(s, true)));
+    }
+    result.v[2304u + i * 2u] = through;
+    result.v[2305u + i * 2u] = which;
+    rayQueryEXT c;
+    rayQueryInitializeEXT(c, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xff,
+                          origin, 0.001, vec3(0.0, 0.0, 1.0), 100.0);
+    while (rayQueryProceedEXT(c)) {}
+    result.v[2816u + i] = vec4(
+        rayQueryGetIntersectionTypeEXT(c, true) == gl_RayQueryCommittedIntersectionNoneEXT
+            ? 0.0 : rayQueryGetIntersectionTEXT(c, true));
     result.v[i] = hit;
     result.v[256u + i] = ids;
     result.v[512u + i] = more;

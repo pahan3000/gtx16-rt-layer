@@ -2,10 +2,12 @@
 #include "scene.h"
 
 #include <cmath>
+#include <functional>
 
 // The right answer for ray number i, worked out here on the CPU by testing every triangle.
 // Ray i starts at (x,y,-1) and goes forward.
-static bool expected(int i, const float *shift, float *t, float *u, float *v, int *which, float *det_at = nullptr) {
+static bool expected(int i, const float *shift, float *t, float *u, float *v, int *which, float *det_at = nullptr,
+                     const std::function<bool(int, double)> &counts = nullptr) {
     // Moving the whole scene is the same as moving the ray the other way.
     const double o[3] = {(i % 16 + 0.37f) / 8.0f - 1.0f - shift[0],
                          (i / 16 + 0.53f) / 8.0f - 1.0f - shift[1], -1.0 - shift[2]};
@@ -26,6 +28,7 @@ static bool expected(int i, const float *shift, float *t, float *u, float *v, in
         const double bv = qz / det;
         const double d = (e2x * qx + e2y * qy + e2z * qz) / det;
         if (bu < 0 || bv < 0 || bu + bv > 1 || d < 0.001 || d > best) continue;
+        if (counts && !counts(number, det)) continue;
         best = d;
         *t = (float)d;
         *u = (float)bu;
