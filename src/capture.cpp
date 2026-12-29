@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -21,6 +22,7 @@
 namespace {
 
 const uint32_t kMaxTriangles = 262144, kLeaf = 4;
+const VkDeviceSize kMaxCopy = 64 << 20;  // most bytes copied for one build
 // Header, at most two nodes per triangle (2 vec4 each), three corners per triangle.
 const VkDeviceSize kSceneBytes = (1 + kMaxTriangles * 7) * 16;
 
@@ -42,6 +44,26 @@ struct Triangle {
     float p[3][3];
 };
 using Mesh = std::shared_ptr<const std::vector<Triangle>>;  // the triangles of one object
+// The GPU copies what the CPU cannot see into one of these, for one build.
+struct Staging {
+    struct Range {
+        VkDeviceAddress address;  // where the bytes are in the program's buffer
+        VkDeviceSize bytes, at;   // at: where they are in our copy
+        VkBuffer source;
+        VkDeviceSize offset;
+    };
+    std::vector<Range> ranges;
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    char *mapped = nullptr;
+    PFN_vkDestroyBuffer destroy = nullptr;
+    PFN_vkFreeMemory free = nullptr;
+    ~Staging() {
+        if (buffer) destroy(device, buffer, nullptr);
+        if (memory) free(device, memory, nullptr);
+    }
+};
 // One thing a command buffer does with acceleration structures, done again at every submit.
 struct Build {
     enum Kind { Object, Scene, Copy } kind;
@@ -50,6 +72,7 @@ struct Build {
     VkDeviceAddress instances = 0;   // Scene: where the list of placed objects is
     uint32_t count = 0;
     bool pointers = false;  // the list holds addresses of instances
+    std::shared_ptr<Staging> staged;  // copies of data in graphics card memory
 };
 
 }  // namespace
@@ -60,8 +83,10 @@ struct Capture {
     VkPhysicalDeviceMemoryProperties types;
 #define FIELD(n) PFN_vk##n n = nullptr;
     CALLS(FIELD)
-    FIELD(GetBufferMemoryRequirements)
+    FIELD(GetBufferMemoryRequirements) FIELD(CmdCopyBuffer) FIELD(CmdPipelineBarrier)
+    FIELD(QueueWaitIdle)
 #undef FIELD
+    unsigned copies = 0;
     std::mutex lock;
     std::unordered_map<VkBuffer, Buffer> buffers;
     std::unordered_map<VkDeviceMemory, Memory> memories;
@@ -88,7 +113,15 @@ template <typename T> Capture &of(T handle) {
 }
 
 // Copies bytes from the program's buffer at a GPU address. False if the CPU cannot see them.
-bool read(Capture &c, VkDeviceAddress from, VkDeviceSize bytes, std::vector<char> &out) {
+bool read(Capture &c, VkDeviceAddress from, VkDeviceSize bytes, std::vector<char> &out,
+          const Staging *staged) {
+    if (staged)
+        for (const auto &r : staged->ranges) {
+            if (from < r.address || from + bytes > r.address + r.bytes) continue;
+            const char *p = staged->mapped + r.at + (from - r.address);
+            out.assign(p, p + bytes);
+            return true;
+        }
     for (const auto &entry : c.buffers) {
         const Buffer &b = entry.second;
         if (!b.address || from < b.address || from + bytes > b.address + b.size) continue;
@@ -135,7 +168,7 @@ const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle>
         if (d.transformData.deviceAddress) {
             std::vector<char> bytes;
             if (!read(c, d.transformData.deviceAddress + g.range.transformOffset, sizeof(transform),
-                      bytes))
+                      bytes, build.staged.get()))
                 return "the CPU cannot read a geometry transform";
             std::memcpy(&transform, bytes.data(), sizeof(transform));
         }
@@ -148,7 +181,8 @@ const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle>
             const uint32_t size = d.indexType == VK_INDEX_TYPE_UINT32 ? 4
                                   : d.indexType == VK_INDEX_TYPE_UINT16 ? 2 : 0;
             if (!size) return "this index type is not supported yet";
-            if (!read(c, d.indexData.deviceAddress + g.range.primitiveOffset, count * 3 * size, raw))
+            if (!read(c, d.indexData.deviceAddress + g.range.primitiveOffset, count * 3 * size, raw,
+                      build.staged.get()))
                 return "the CPU cannot read the index data";
             for (uint32_t i = 0; i < count * 3; i++) {
                 uint32_t value = 0;
@@ -160,7 +194,7 @@ const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle>
         const uint32_t high = *std::max_element(index.begin(), index.end());
         const VkDeviceSize skip = d.indexType == VK_INDEX_TYPE_NONE_KHR ? g.range.primitiveOffset : 0;
         if (!read(c, d.vertexData.deviceAddress + skip + low * d.vertexStride,
-                  (high - low) * d.vertexStride + 12, raw))
+                  (high - low) * d.vertexStride + 12, raw, build.staged.get()))
             return "the CPU cannot read the vertex data";
         for (uint32_t i = 0; i < count; i++) {
             Triangle t;
@@ -229,7 +263,7 @@ void update_scene(Capture &c, const Build &build) {
     if (!c.address) return;  // there is no scene buffer
     std::vector<char> list, one;
     const VkDeviceSize step = build.pointers ? 8 : sizeof(VkAccelerationStructureInstanceKHR);
-    if (build.count && !read(c, build.instances, build.count * step, list)) {
+    if (build.count && !read(c, build.instances, build.count * step, list, build.staged.get())) {
         c.log("scene not updated: the CPU cannot read the list of objects");
         return;
     }
@@ -241,7 +275,7 @@ void update_scene(Capture &c, const Build &build) {
         if (build.pointers) {
             VkDeviceAddress at;
             std::memcpy(&at, source, 8);
-            if (!read(c, at, sizeof(instance), one)) {
+            if (!read(c, at, sizeof(instance), one, nullptr)) {
                 missing++;
                 continue;
             }
@@ -274,10 +308,108 @@ void update_scene(Capture &c, const Build &build) {
               (unsigned)tris.size(), missing);
 }
 
-void submitted(Capture &c, VkCommandBuffer cmd) {
-    auto found = c.builds.find(cmd);
-    if (found == c.builds.end()) return;
-    for (const Build &build : found->second) {
+// GTX16_COPY=1 copies everything, to test this on GPUs where the CPU sees all memory.
+bool copy_all() {
+    const char *on = std::getenv("GTX16_COPY");
+    return on && *on == '1';
+}
+
+// Notes that these bytes must be copied by the GPU, if the CPU cannot see them.
+void want(Capture &c, Staging &s, VkDeviceAddress from, VkDeviceSize bytes, VkDeviceSize &total) {
+    for (const auto &entry : c.buffers) {
+        const Buffer &b = entry.second;
+        if (!b.address || from < b.address || from >= b.address + b.size) continue;
+        auto found = c.memories.find(b.memory);
+        if (found == c.memories.end()) continue;
+        const auto flags = c.types.memoryTypes[found->second.type].propertyFlags;
+        if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !copy_all()) return;
+        bytes = std::min(bytes, b.address + b.size - from);  // never past the end
+        if (!bytes || bytes > kMaxCopy - total) return;
+        s.ranges.push_back({from, bytes, total, entry.first, from - b.address});
+        total += (bytes + 15) & ~VkDeviceSize(15);
+        return;
+    }
+}
+
+// Records commands that copy the data of one build out of graphics card memory.
+void stage(Capture &c, VkCommandBuffer cmd, Build &build) {
+    auto s = std::make_shared<Staging>();
+    VkDeviceSize total = 0;
+    for (const Geometry &g : build.geometry) {
+        const auto &d = g.data;
+        const VkDeviceSize count = g.range.primitiveCount;
+        if (!count) continue;
+        if (d.transformData.deviceAddress)
+            want(c, *s, d.transformData.deviceAddress + g.range.transformOffset,
+                 sizeof(VkTransformMatrixKHR), total);
+        VkDeviceAddress vertices = d.vertexData.deviceAddress;
+        VkDeviceSize last = g.range.firstVertex + VkDeviceSize(d.maxVertex);
+        if (d.indexType == VK_INDEX_TYPE_NONE_KHR) {
+            vertices += g.range.primitiveOffset;
+            last = g.range.firstVertex + count * 3 - 1;
+        } else {
+            const VkDeviceSize size = d.indexType == VK_INDEX_TYPE_UINT32 ? 4 : 2;
+            want(c, *s, d.indexData.deviceAddress + g.range.primitiveOffset, count * 3 * size, total);
+        }
+        want(c, *s, vertices, last * d.vertexStride + 12, total);
+    }
+    if (build.kind == Build::Scene && build.count && !build.pointers)
+        want(c, *s, build.instances,
+             build.count * VkDeviceSize(sizeof(VkAccelerationStructureInstanceKHR)), total);
+    if (s->ranges.empty()) return;  // the CPU sees everything
+
+    s->device = c.device;
+    s->destroy = c.DestroyBuffer;
+    s->free = c.FreeMemory;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = total;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (c.CreateBuffer(c.device, &info, nullptr, &s->buffer) != VK_SUCCESS) return;
+    VkMemoryRequirements need;
+    c.GetBufferMemoryRequirements(c.device, s->buffer, &need);
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate.allocationSize = need.size;
+    const VkMemoryPropertyFlags wanted =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    int chosen = -1;
+    for (uint32_t i = 0; i < c.types.memoryTypeCount; i++) {
+        const auto flags = c.types.memoryTypes[i].propertyFlags;
+        if (!(need.memoryTypeBits >> i & 1) || (flags & wanted) != wanted) continue;
+        const bool cached = flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;  // much faster to read
+        if (chosen < 0 || cached) chosen = (int)i;
+        if (cached) break;
+    }
+    if (chosen < 0) return;
+    allocate.memoryTypeIndex = (uint32_t)chosen;
+    void *p = nullptr;
+    if (c.AllocateMemory(c.device, &allocate, nullptr, &s->memory) != VK_SUCCESS ||
+        c.BindBufferMemory(c.device, s->buffer, s->memory, 0) != VK_SUCCESS ||
+        c.MapMemory(c.device, s->memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
+        c.log("object: could not make room to copy from graphics card memory");
+        return;
+    }
+    s->mapped = (char *)p;
+
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    c.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         1, &barrier, 0, nullptr, 0, nullptr);
+    for (const auto &r : s->ranges) {
+        const VkBufferCopy region{r.offset, r.at, r.bytes};
+        c.CmdCopyBuffer(cmd, r.source, s->buffer, 1, &region);
+    }
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    c.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &barrier, 0, nullptr, 0, nullptr);
+    if (++c.copies <= 10)
+        c.log("object or list: copying %u bytes from graphics card memory", (unsigned)total);
+    build.staged = std::move(s);
+}
+
+void process(Capture &c, const std::vector<Build> &builds) {
+    for (const Build &build : builds) {
         if (build.kind == Build::Object) {
             update_object(c, build);
         } else if (build.kind == Build::Scene) {
@@ -290,6 +422,33 @@ void submitted(Capture &c, VkCommandBuffer cmd) {
             }
         }
     }
+}
+
+// Sends the work to the GPU and reads the triangles. Normally they are read first. If the GPU
+// has to copy some out of its own memory, we wait for it and read afterwards, so rays traced
+// in the same submission still see the scene from before.
+template <typename Send>
+VkResult submit(Capture &c, VkQueue queue, const std::vector<VkCommandBuffer> &cmds, Send send) {
+    std::vector<Build> builds;
+    bool wait = false;
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        for (VkCommandBuffer cmd : cmds) {
+            auto found = c.builds.find(cmd);
+            if (found == c.builds.end()) continue;
+            for (const Build &build : found->second) {
+                wait |= build.staged != nullptr;
+                builds.push_back(build);
+            }
+        }
+        if (!wait) process(c, builds);
+    }
+    const VkResult r = send();
+    if (wait && r == VK_SUCCESS && c.QueueWaitIdle(queue) == VK_SUCCESS) {
+        std::lock_guard<std::mutex> guard(c.lock);
+        process(c, builds);
+    }
+    return r;
 }
 
 #define HOOK(ret, name) VKAPI_ATTR ret VKAPI_CALL name
@@ -349,7 +508,17 @@ HOOK(VkResult, UnmapMemory2KHR)(VkDevice device, const VkMemoryUnmapInfoKHR *inf
 HOOK(VkResult, CreateBuffer)(VkDevice device, const VkBufferCreateInfo *info,
                              const VkAllocationCallbacks *alloc, VkBuffer *out) {
     Capture &c = of(device);
-    const VkResult r = c.CreateBuffer(device, info, alloc, out);
+    // Let us copy from every buffer that has a GPU address.
+    VkBufferCreateInfo changed = *info;
+    changed.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VkBufferUsageFlags2CreateInfoKHR *usage2 = nullptr;  // replaces usage, if present
+    for (auto *next = (VkBaseOutStructure *)info->pNext; next; next = next->pNext)
+        if (next->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR)
+            usage2 = (VkBufferUsageFlags2CreateInfoKHR *)next;
+    const auto before = usage2 ? usage2->usage : 0;
+    if (usage2) usage2->usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    const VkResult r = c.CreateBuffer(device, &changed, alloc, out);
+    if (usage2) usage2->usage = before;
     if (r == VK_SUCCESS) {
         std::lock_guard<std::mutex> guard(c.lock);
         c.buffers[*out] = Buffer{info->size};
@@ -449,32 +618,28 @@ HOOK(void, CmdBuildAccelerationStructuresKHR)(
             }
         }
         std::lock_guard<std::mutex> guard(c.lock);
+        stage(c, cmd, build);
         c.builds[cmd].push_back(std::move(build));
     }
     c.CmdBuildAccelerationStructuresKHR(cmd, count, infos, ranges);
 }
-// The triangles are read just before the GPU gets the work, when the program has written them.
 HOOK(VkResult, QueueSubmit)(VkQueue queue, uint32_t count, const VkSubmitInfo *submits,
                             VkFence fence) {
     Capture &c = of(queue);
-    {
-        std::lock_guard<std::mutex> guard(c.lock);
-        for (uint32_t i = 0; i < count; i++)
-            for (uint32_t j = 0; j < submits[i].commandBufferCount; j++)
-                submitted(c, submits[i].pCommandBuffers[j]);
-    }
-    return c.QueueSubmit(queue, count, submits, fence);
+    std::vector<VkCommandBuffer> cmds;
+    for (uint32_t i = 0; i < count; i++)
+        cmds.insert(cmds.end(), submits[i].pCommandBuffers,
+                    submits[i].pCommandBuffers + submits[i].commandBufferCount);
+    return submit(c, queue, cmds, [&] { return c.QueueSubmit(queue, count, submits, fence); });
 }
 HOOK(VkResult, QueueSubmit2)(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
                              VkFence fence) {
     Capture &c = of(queue);
-    {
-        std::lock_guard<std::mutex> guard(c.lock);
-        for (uint32_t i = 0; i < count; i++)
-            for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; j++)
-                submitted(c, submits[i].pCommandBufferInfos[j].commandBuffer);
-    }
-    return c.QueueSubmit2(queue, count, submits, fence);
+    std::vector<VkCommandBuffer> cmds;
+    for (uint32_t i = 0; i < count; i++)
+        for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; j++)
+            cmds.push_back(submits[i].pCommandBufferInfos[j].commandBuffer);
+    return submit(c, queue, cmds, [&] { return c.QueueSubmit2(queue, count, submits, fence); });
 }
 
 }  // namespace
@@ -500,7 +665,8 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     c->types = memory;
 #define LOAD(n) c->n = (PFN_vk##n)gdpa(device, "vk" #n);
     CALLS(LOAD)
-    LOAD(GetBufferMemoryRequirements)
+    LOAD(GetBufferMemoryRequirements) LOAD(CmdCopyBuffer) LOAD(CmdPipelineBarrier)
+    LOAD(QueueWaitIdle)
 #undef LOAD
     if (!c->MapMemory2KHR) c->MapMemory2KHR = (PFN_vkMapMemory2KHR)gdpa(device, "vkMapMemory2");
     if (!c->UnmapMemory2KHR)
@@ -551,6 +717,7 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 
 void capture_destroy(Capture *c) {
     if (!c) return;
+    c->builds.clear();  // frees the copies
     if (c->scene_buffer) c->DestroyBuffer(c->device, c->scene_buffer, nullptr);
     if (c->scene_memory) c->FreeMemory(c->device, c->scene_memory, nullptr);
     {

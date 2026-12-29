@@ -74,7 +74,15 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource *readback = make_buffer(device, D3D12_HEAP_TYPE_READBACK, size,
                                            D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!vertices || !indices || !instances || !results || !readback)
+    // Games keep triangles in graphics card memory: the CPU fills the buffers above,
+    // the GPU copies them into these, and the builds use these.
+    const auto common = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource *gpu_vertices =
+        make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, triangles * 36, common);
+    ID3D12Resource *gpu_indices =
+        make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, triangles * 12, common);
+    if (!gpu_vertices || !gpu_indices ||
+        !vertices || !indices || !instances || !results || !readback)
         return fail("could not make the buffers");
     float *vertex = nullptr;
     UINT *index = nullptr;
@@ -108,8 +116,8 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
             mesh.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
             mesh.IndexFormat = DXGI_FORMAT_R32_UINT;
             mesh.VertexCount = mesh.IndexCount = (i ? triangles - half : half) * 3;
-            mesh.VertexBuffer = {vertices->GetGPUVirtualAddress() + i * half * 36, 12};
-            mesh.IndexBuffer = indices->GetGPUVirtualAddress() + i * half * 12;
+            mesh.VertexBuffer = {gpu_vertices->GetGPUVirtualAddress() + i * half * 36, 12};
+            mesh.IndexBuffer = gpu_indices->GetGPUVirtualAddress() + i * half * 12;
             in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
             in.NumDescs = 1;
             in.pGeometryDescs = &geometry[i];
@@ -148,10 +156,24 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
     ID3D12GraphicsCommandList4 *list = nullptr;
     OK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, memory, nullptr,
                                  IID_PPV_ARGS(&list)));
+    list->CopyBufferRegion(gpu_vertices, 0, vertices, 0, triangles * 36);
+    list->CopyBufferRegion(gpu_indices, 0, indices, 0, triangles * 12);
+    for (ID3D12Resource *buffer : {gpu_vertices, gpu_indices}) {
+        D3D12_RESOURCE_BARRIER ready = {};
+        ready.Transition = {buffer, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        list->ResourceBarrier(1, &ready);
+    }
     for (int i = 0; i < 3; i++) {
         list->BuildRaytracingAccelerationStructure(&builds[i], 0, nullptr);
         barrier(list, built[i]);
     }
+    OK(list->Close());
+    // The rays are traced in a second list, sent after the builds, as the layer needs for now.
+    ID3D12GraphicsCommandList4 *builder = list;
+    OK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&memory)));
+    OK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, memory, nullptr,
+                                 IID_PPV_ARGS(&list)));
     list->SetComputeRootSignature(root);
     list->SetPipelineState(pipeline);
     list->SetComputeRootShaderResourceView(0, builds[2].DestAccelerationStructureData);
@@ -173,7 +195,8 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
         for (int i = 0; i < 2; i++)
             for (int k = 0; k < 3; k++) object[i].Transform[k][3] = place[i][k][3] + shift[k];
-        ID3D12CommandList *const lists[] = {list};
+        ID3D12CommandList *const first[] = {builder}, *const lists[] = {list};
+        queue->ExecuteCommandLists(1, first);
         queue->ExecuteCommandLists(1, lists);
         OK(queue->Signal(fence, frame + 1));
         OK(fence->SetEventOnCompletion(frame + 1, nullptr));  // waits here

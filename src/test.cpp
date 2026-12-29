@@ -250,6 +250,12 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &built, 0, nullptr, 0, nullptr);
     }
+    OK(vkEndCommandBuffer(cmd));
+    VkCommandBuffer builder = cmd;  // the rays are traced by a second submission
+    OK(vkAllocateCommandBuffers(device, &cbai, &cmd));
+    OK(vkBeginCommandBuffer(cmd, &begin));
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &built, 0, nullptr, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
     vkCmdDispatch(cmd, 4, 1, 1);
@@ -271,6 +277,9 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         for (int i = 0; i < 2; i++)
             for (int k = 0; k < 3; k++)
                 object_list[i].transform.matrix[k][3] = place[i].matrix[k][3] + shift[k];
+        VkSubmitInfo first = submit;
+        first.pCommandBuffers = &builder;
+        OK(vkQueueSubmit(queue, 1, &first, VK_NULL_HANDLE));
         OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
         int right = 0, hits = 0;
