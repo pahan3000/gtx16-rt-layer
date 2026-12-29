@@ -1,20 +1,23 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if not exist logs mkdir logs
 set "VK_ADD_LAYER_PATH=%~dp0."
 set "VK_INSTANCE_LAYERS=VK_LAYER_GTX16_rt"
-set "GTX16_LOG=%~dp0gtx16_layer.log"
-del gtx16_layer.log 2>nul
+set "GTX16_LOG=%~dp0logs\gtx16_layer.log"
+del logs\gtx16_layer.log 2>nul
 rem With admin rights Vulkan ignores VK_ADD_LAYER_PATH. Then list the layer in
 rem the registry while the test runs. Only programs that ask for it use it.
 set "KEY=HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers"
 set "ADMIN="
 net session >nul 2>&1 && set "ADMIN=1"
 if defined ADMIN reg add "%KEY%" /v "%~dp0gtx16_layer.json" /t REG_DWORD /d 0 /f >nul
-gtx16_test.exe > gtx16_test.txt 2>&1
+gtx16_test.exe > logs\gtx16_test.txt 2>&1
 if defined ADMIN reg delete "%KEY%" /v "%~dp0gtx16_layer.json" /f >nul
-type gtx16_test.txt
+type logs\gtx16_test.txt
 echo.
-if exist gtx16_layer.log (type gtx16_layer.log) else (echo No layer log was written.)
+if exist logs\gtx16_layer.log (type logs\gtx16_layer.log) else (echo No layer log was written.)
 echo.
+powershell -NoProfile -Command "Compress-Archive -Path 'logs\*' -DestinationPath 'logs.zip' -Force"
+echo Logs are in the 'logs' folder and in logs.zip
 pause

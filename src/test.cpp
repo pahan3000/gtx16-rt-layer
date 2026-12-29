@@ -45,8 +45,6 @@ int main() {
     I(vkGetPhysicalDeviceQueueFamilyProperties);
     I(vkCreateDevice);
     I(vkGetDeviceProcAddr);
-    const bool layer_active = gipa(instance, "vkGtx16Stage") != nullptr;
-    std::printf("Layer active: %s\n", layer_active ? "yes" : "NO");
 
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(instance, &n, nullptr);
@@ -83,6 +81,10 @@ int main() {
         (PFN_vkCreateShaderModule)vkGetDeviceProcAddr(device, "vkCreateShaderModule");
     auto vkDestroyShaderModule =
         (PFN_vkDestroyShaderModule)vkGetDeviceProcAddr(device, "vkDestroyShaderModule");
+
+    // Ask through the device: the Windows Vulkan loader may hide our own name at instance level.
+    const bool layer_active = vkGetDeviceProcAddr(device, "vkGtx16Stage") != nullptr;
+    std::printf("Layer active: %s\n", layer_active ? "yes" : "NO");
 
     // An empty compute shader, written by hand as SPIR-V words.
     const uint32_t code[] = {

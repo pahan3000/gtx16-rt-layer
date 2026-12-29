@@ -45,11 +45,11 @@ runs `build.bat` by itself. To turn it off, delete `.git\hooks\post-applypatch`.
 2. Unzip it into a new folder.
 3. Double-click **run_test.bat**.
 4. You should see `RESULT: PASS`.
-5. Send back `gtx16_test.txt` and `gtx16_layer.log` from the same folder.
+5. The logs are saved in the `logs` folder and packed into `logs.zip`.
 
 6. Then double-click **run_dx12_test.bat**. It runs a DirectX 12 program
-   through vkd3d-proton 3.2 and our layer. Send back `gtx16_dx12test.txt`,
-   `gtx16_dx12_layer.log` and `vkd3d.log`.
+   through vkd3d-proton 3.2 and our layer. Then send back `logs.zip`
+   (it holds the logs of both tests).
 
 Nothing is installed. If your programs run with admin rights, the `.bat` files
 add the layer to the registry and remove it again after the test.

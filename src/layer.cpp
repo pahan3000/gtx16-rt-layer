@@ -285,6 +285,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     HOOK("vkGetDeviceProcAddr", GetDeviceProcAddr);
     HOOK("vkDestroyDevice", DestroyDevice);
     HOOK("vkCreateShaderModule", CreateShaderModule);
+    HOOK("vkGtx16Stage", Gtx16Stage);
     return next(device, wanted);
 }
 
