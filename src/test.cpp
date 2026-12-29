@@ -571,6 +571,11 @@ int main() {
                 if (run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex, gipa,
                               vkGetDeviceProcAddr, sizes[i][0], sizes[i][1]))
                     return 1;
+            // See-through walls, one behind the other.
+            for (uint32_t layers : {1, 4, 16})
+                if (count == 2 && run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex,
+                                            gipa, vkGetDeviceProcAddr, 50, 100, layers))
+                    return 1;
         }
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyShaderModule(device, pci.stage.module, nullptr);

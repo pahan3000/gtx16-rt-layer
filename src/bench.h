@@ -1,14 +1,16 @@
 // Speed test, run with GTX16_BENCH=1: a wavy wall in 6 objects, of wide x high squares (two
-// triangles each) per object, and 262144 rays. Included by test.cpp, which has make_input and fail.
+// triangles each) per object, and 262144 rays. With layers, the wall is placed that many times,
+// one behind the other, and rays have to go through see-through triangles to the last one. Included by test.cpp, which has make_input and fail.
 #pragma once
 #include "bench_shader.h"
+#include "leaves_shader.h"
 
 #include <chrono>
 
 static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
                      VkPipelineLayout layout, VkDescriptorSetLayout set_layout, uint32_t family,
                      PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa,
-                     uint32_t kWide, uint32_t kHigh) {
+                     uint32_t kWide, uint32_t kHigh, uint32_t layers = 0) {
     auto memory_props = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
         instance, "vkGetPhysicalDeviceMemoryProperties");
     auto properties =
@@ -30,6 +32,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     const bool on_gpu = env && *env == '1';
     const uint32_t kObjects = 6, kEach = kWide * kHigh * 2;
     const uint32_t kRays = 512 * 512;
+    const uint32_t kPlaced = kObjects * (layers ? layers : 1);
 
     VkPhysicalDeviceMemoryProperties types;
     memory_props(gpu, &types);
@@ -51,7 +54,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     VkDeviceAddress vertex_at, instance_at, unused;
     float *vertex = (float *)input(kObjects * kEach * 36, source, &vertex_at);
     auto *list = (VkAccelerationStructureInstanceKHR *)input(
-        kObjects * sizeof(VkAccelerationStructureInstanceKHR), source, &instance_at);
+        kPlaced * sizeof(VkAccelerationStructureInstanceKHR), source, &instance_at);
     float *result = (float *)input(kRays * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &unused);
     const VkBuffer result_buffer = buffers.back();
     if (!vertex || !list || !result) return fail("speed test: could not make the buffers");
@@ -86,7 +89,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     VkAccelerationStructureBuildRangeInfoKHR range[kObjects + 1];
     for (uint32_t i = 0; i <= kObjects; i++) {
         const bool top = i == kObjects;
-        range[i] = {top ? kObjects : kEach, 0, 0, 0};
+        range[i] = {top ? kPlaced : kEach, 0, 0, 0};
         geometry[i] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         if (!top) {
             geometry[i].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
@@ -128,22 +131,23 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
         builds[i].dstAccelerationStructure = objects[i];
         builds[i].scratchData.deviceAddress = (scratch + 255) & ~VkDeviceAddress(255);
     }
-    for (uint32_t i = 0; i < kObjects; i++) {
+    for (uint32_t i = 0; i < kPlaced; i++) {
         VkAccelerationStructureDeviceAddressInfoKHR where{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
-        where.accelerationStructure = objects[i];
+        where.accelerationStructure = objects[i % kObjects];
         list[i] = {};
         list[i].transform = {{{1, 0, 0, -1.0f + (i % 3) * (2.0f / 3.0f)},
-                              {0, 1, 0, -1.0f + float(i / 3)},
-                              {0, 0, 1, 0}}};
+                              {0, 1, 0, -1.0f + float(i % kObjects / 3)},
+                              {0, 0, 1, 0.25f * float(i / kObjects)}}};
+        list[i].instanceCustomIndex = i / kObjects + 1 == layers;  // the last wall
         list[i].mask = 0xff;
         list[i].accelerationStructureReference =
             vkGetAccelerationStructureDeviceAddressKHR(device, &where);
     }
 
     VkShaderModuleCreateInfo code{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    code.codeSize = sizeof(kBenchShader);
-    code.pCode = kBenchShader;
+    code.codeSize = layers ? sizeof(kLeavesShader) : sizeof(kBenchShader);
+    code.pCode = layers ? kLeavesShader : kBenchShader;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -248,10 +252,14 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
         if (build < best_build) best_build = build;
         if (rays < best_rays) best_rays = rays;
         hits = 0;
-        for (uint32_t i = 0; i < kRays; i++) hits += result[i] > 0.0f;
+        for (uint32_t i = 0; i < kRays; i++) hits += result[i] > (layers ? 0.85f + 0.25f * (layers - 1) : 0.0f);
     }
-    std::printf("Speed test (%u triangles, %u rays), build on the %s:\n", kObjects * kEach, kRays,
-                on_gpu ? "graphics card" : "processor");
+    if (layers)
+        std::printf("See-through speed test, %u layers (%u triangles, %u rays), build on the %s:\n",
+                    layers, kPlaced * kEach, kRays, on_gpu ? "graphics card" : "processor");
+    else
+        std::printf("Speed test (%u triangles, %u rays), build on the %s:\n", kObjects * kEach,
+                    kRays, on_gpu ? "graphics card" : "processor");
     std::printf("  build: %.2f ms\n  rays:  %.2f ms (%.1f million rays per second)\n", best_build,
                 best_rays, kRays / best_rays / 1000.0);
     std::printf("  rays that hit: %u of %u\n", hits, kRays);
