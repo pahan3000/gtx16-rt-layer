@@ -2,9 +2,9 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 // Stage 4, step 3: the ray tracing code that the layer adds to a shader.
-// One ray query. A search finds the next triangle in order of distance (then number), so
-// nothing but the last one found has to be kept: a see-through triangle stops the search, the
-// program looks at it, and the next search starts again behind it.
+// One ray query. It keeps the place where it is in the tree: a see-through triangle stops the
+// search, the program looks at it, and the search goes on from there. So see-through triangles
+// come in the order of the tree, not of distance, as Vulkan allows.
 // A hit is (distance, u, v, 1), ids = (triangle, object, custom index, shader table offset),
 // more = (geometry, 1 if the front side was hit) and the object's matrix: 3 rows object to
 // world, 3 rows back.
@@ -25,8 +25,9 @@ struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
 struct Query {
     vec4 origin;  // w: tmin
     vec4 dir;     // w: tmax
-    uvec4 info;   // ray flags, cull mask, last see-through triangle found, 1: search is over
-    float after;  // and its distance
+    uvec4 info;   // ray flags, cull mask, not used, 1: search is over
+    uvec4 walk;   // nodes left on the stack, next triangle of the leaf, end of the leaf
+    uint stack[32];
     Hit committed;
     Hit candidate;
 };
@@ -40,7 +41,8 @@ void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, 
     q.origin = vec4(origin, tmin);
     q.dir = vec4(dir, tmax);
     q.info = uvec4(flags, mask, 0u, 0u);
-    q.after = -1e38;
+    q.walk = uvec4(1u, 0u, 0u, 0u);
+    q.stack[0] = 0u;  // the top of the tree
     q.committed = none;
     q.candidate = none;
 }
@@ -53,6 +55,19 @@ void gtx16_confirm(inout Query q) {
     if ((q.info.x & 4u) != 0u) q.info.w = 1u;  // the first hit is enough
 }
 
+// What a ray query can tell about the triangle that starts at c.
+Hit gtx16_hit(uint c, vec3 tuv, float side, float w) {
+    uvec2 where = uvec2(0x11111111u, 0x22222222u);
+    vec4 rest = scene.v[c + 3u];
+    Hit found;
+    found.hit = vec4(tuv, w);
+    found.ids = vec4(scene.v[c].w, rest.xyz);
+    found.more = vec4(rest.w, side > 0.0 ? 1.0 : 0.0, 0.0, 0.0);
+    uint at = 1u + 1048576u * 6u + uint(rest.x) * 6u;  // as in capture.cpp
+    for (uint k = 0u; k < 6u; k++) found.place[k] = scene.v[at + k];
+    return found;
+}
+
 // True: a see-through triangle is waiting in q.candidate. False: the search is over.
 bool gtx16_proceed(inout Query q) {
     uvec2 where = uvec2(0x11111111u, 0x22222222u);
@@ -61,39 +76,21 @@ bool gtx16_proceed(inout Query q) {
     if (q.info.w != 0u || nodes == 0u || (flags & 0x100u) != 0u) return false;
     uint corners = 1u + nodes * 2u;
     vec3 origin = q.origin.xyz, dir = q.dir.xyz;
-    float tmin = q.origin.w, after = q.after;
-    uint last = q.info.z;
+    float tmin = q.origin.w;
     bool solid = q.committed.hit.w != 0.0;  // then only closer triangles count
     float limit = solid ? q.committed.hit.x : q.dir.w;
     // Avoid dividing by zero for rays that run along an axis.
     vec3 inv = 1.0 / mix(dir, vec3(1e-20), lessThan(abs(dir), vec3(1e-20)));
-    vec3 best = vec3(0.0);  // distance, u, v
+    uint top = q.walk.x, next = q.walk.y, end = q.walk.z;
+    uint stack[32];  // a copy, which is much faster than the query's own
+    for (uint k = 0u; k < top; k++) stack[k] = q.stack[k];
+    vec3 best = vec3(0.0);  // distance, u, v of the closest solid triangle found now
     uint hit = 0u;
+    bool seen = false;
     float side = 0.0;
-    bool opaque = false;
-    uint stack[32];
-    int top = 0;
-    stack[0] = 0u;
-    while (top >= 0) {
-        uint n = stack[top--];
-        vec4 lo = scene.v[1u + n * 2u];
-        vec4 hi = scene.v[2u + n * 2u];
-        vec3 t0 = (lo.xyz - origin) * inv;
-        vec3 t1 = (hi.xyz - origin) * inv;
-        vec3 near = min(t0, t1);
-        vec3 far = max(t0, t1);
-        float enter = max(max(near.x, near.y), max(near.z, tmin));
-        float leave = min(min(far.x, far.y), min(far.z, limit));
-        if (enter > leave || leave < after) continue;  // the ray misses this box, or is past it
-        uint first = uint(lo.w);
-        uint count = uint(hi.w);
-        if (count == 0u) {  // not a leaf: look at both children
-            stack[++top] = first;
-            stack[++top] = n + 1u;
-            continue;
-        }
-        for (uint i = first; i < first + count; i++) {
-            uint c = corners + i * 4u;
+    while (true) {
+        while (next < end) {  // the triangles of the leaf
+            uint c = corners + next++ * 4u;
             vec3 a = scene.v[c].xyz;
             vec3 e1 = scene.v[c + 1u].xyz - a;
             vec3 e2 = scene.v[c + 2u].xyz - a;
@@ -107,42 +104,53 @@ bool gtx16_proceed(inout Query q) {
             float t = dot(e2, r) / det;
             if (u < 0.0 || v < 0.0 || u + v > 1.0 || t < tmin || t > limit) continue;
             if (solid && t >= limit) continue;
-            if (t < after || (t == after && c <= last)) continue;  // offered before
-            if (hit != 0u && t == limit && c > hit) continue;
             uint own = uint(scene.v[c + 2u].w);
             if (((own >> 2u) & q.info.y & 0xffu) == 0u) continue;
             bool full = (flags & 1u) != 0u || ((flags & 2u) == 0u && (own & 1u) != 0u);
             if ((flags & (full ? 0x40u : 0x80u)) != 0u) continue;
             float turned = det * scene.v[c + 1u].w;  // above 0: the front side
             if ((own & 2u) == 0u && (flags & (turned > 0.0 ? 0x20u : 0x10u)) != 0u) continue;
+            if (!full) {  // the program has to decide
+                q.candidate = gtx16_hit(c, vec3(t, u, v), turned, 0.0);  // w 0: a triangle
+                seen = true;
+                for (uint k = 0u; k < top; k++) q.stack[k] = stack[k];  // to go on from here
+                break;
+            }
             limit = t;  // from now on only closer hits count
+            solid = true;
             best = vec3(t, u, v);
             hit = c;
             side = turned;
-            opaque = full;
+            if ((flags & 4u) != 0u) {  // the first hit is enough
+                top = 0u;
+                next = end;
+            }
         }
+        if (seen || top == 0u) break;
+        uint n = stack[--top];
+        vec4 lo = scene.v[1u + n * 2u];
+        vec4 hi = scene.v[2u + n * 2u];
+        vec3 t0 = (lo.xyz - origin) * inv;
+        vec3 t1 = (hi.xyz - origin) * inv;
+        vec3 near = min(t0, t1);
+        vec3 far = max(t0, t1);
+        float enter = max(max(near.x, near.y), max(near.z, tmin));
+        float leave = min(min(far.x, far.y), min(far.z, limit));
+        if (enter > leave) continue;  // the ray misses this box
+        uint first = uint(lo.w);
+        uint count = uint(hi.w);
+        if (count == 0u) {  // not a leaf: look at both children
+            stack[top++] = first;
+            stack[top++] = n + 1u;
+            continue;
+        }
+        next = first;
+        end = first + count;
     }
-    if (hit == 0u) {
-        q.info.w = 1u;
-        return false;
-    }
-    vec4 rest = scene.v[hit + 3u];
-    Hit found;
-    found.hit = vec4(best, 0.0);  // w: 0 is also "a triangle" for a candidate
-    found.ids = vec4(scene.v[hit].w, rest.xyz);
-    found.more = vec4(rest.w, side > 0.0 ? 1.0 : 0.0, 0.0, 0.0);
-    uint at = 1u + 1048576u * 6u + uint(rest.x) * 6u;  // as in capture.cpp
-    for (uint k = 0u; k < 6u; k++) found.place[k] = scene.v[at + k];
-    if (opaque) {  // the closest one left, so nothing else can matter
-        found.hit.w = 1.0;
-        q.committed = found;
-        q.info.w = 1u;
-        return false;
-    }
-    q.candidate = found;
-    q.after = best.x;
-    q.info.z = hit;
-    return true;
+    q.walk = uvec4(top, next, end, 0u);
+    if (hit != 0u) q.committed = gtx16_hit(hit, best, side, 1.0);
+    if (!seen) q.info.w = 1u;
+    return seen;
 }
 
 void main() {

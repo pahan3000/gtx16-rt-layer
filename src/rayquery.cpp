@@ -275,7 +275,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         } else if (is_getter(op) && count >= 4) {
             const uint32_t type = w[1], id = w[2];
             const bool committed = count >= 5 && numbers.count(w[4]) && numbers[w[4]] == 1;
-            const uint32_t which = committed ? 4 : 5;  // the hit in the query
+            const uint32_t which = committed ? 5 : 6;  // the hit in the query (trace.comp)
             // Where in the hit the value is: {which member, which part}.
             uint32_t member = 0, part_of = 0;
             bool known = true;
