@@ -11,12 +11,6 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef _WIN32
-#define EXPORT extern "C" __declspec(dllexport)
-#else
-#define EXPORT extern "C" __attribute__((visibility("default")))
-#endif
-
 namespace {
 
 const char *const kLayerName = "VK_LAYER_GTX16_rt";
@@ -318,7 +312,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
 
 }  // namespace
 
-EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+// Exported through gtx16_layer.def on Windows. The Vulkan headers already declare it.
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *v) {
     if (!v || v->loaderLayerInterfaceVersion < 2) return VK_ERROR_INITIALIZATION_FAILED;
     v->loaderLayerInterfaceVersion = 2;

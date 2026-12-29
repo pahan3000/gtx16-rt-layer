@@ -8,7 +8,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cmake -B build -A x64
-      - run: cmake --build build --config Release
+      - name: Build
+        run: |
+          cmake --build build --config Release 2>&1 | Tee-Object build.log
+          if ($LASTEXITCODE -ne 0) {
+            # Show the errors on the run page.
+            Select-String -Path build.log -Pattern 'error' | Select-Object -First 10 |
+              ForEach-Object { "::error::$($_.Line)" }
+            exit 1
+          }
+      - name: Get vkd3d-proton 3.2
+        run: |
+          Invoke-WebRequest https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.2/vkd3d-proton-3.2.tar.zst -OutFile vkd3d.tar.zst
+          if ((Get-FileHash vkd3d.tar.zst).Hash -ne '48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b') { throw 'vkd3d-proton download does not match' }
+          7z x vkd3d.tar.zst
+          7z x vkd3d.tar
+          Invoke-WebRequest https://raw.githubusercontent.com/HansKristian-Work/vkd3d-proton/v3.2/LICENSE -OutFile vkd3d-proton-LICENSE.txt
       - name: Collect files
         run: |
           mkdir out
@@ -16,6 +31,12 @@ jobs:
           copy build/Release/gtx16_layer.json out/
           copy build/Release/gtx16_test.exe out/
           copy scripts/run_test.bat out/
+          copy scripts/run_dx12_test.bat out/
+          mkdir out/dx12
+          copy build/Release/gtx16_dx12test.exe out/dx12/
+          copy vkd3d-proton-3.2/x64/d3d12.dll out/dx12/
+          copy vkd3d-proton-3.2/x64/d3d12core.dll out/dx12/
+          copy vkd3d-proton-LICENSE.txt out/dx12/
       - uses: actions/upload-artifact@v7
         with:
           name: gtx16-windows

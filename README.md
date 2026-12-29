@@ -12,8 +12,8 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 
 ## Stages
 
-1. **(now)** A layer that only logs, and a small test program.
-2. Check that a DirectX 12 demo loads vkd3d-proton and the layer.
+1. A layer that only logs, and a small test program.
+2. **(now)** Check that a DirectX 12 test program loads vkd3d-proton and the layer.
 3. Report ray query and always answer "no hit".
 4. Real BVH and traversal, tested on one triangle.
 5. Use it with a real program.
@@ -27,7 +27,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
   so it is not expected to work.
 - Software ray tracing will probably be slow.
 
-## Test stage 1 (Windows)
+## Test (Windows)
 
 1. On GitHub open **Actions**, click the newest green run, and download
    **gtx16-windows** at the bottom of the page.
@@ -36,6 +36,10 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
    (Vulkan then ignores the layer settings).
 4. You should see `RESULT: PASS`.
 5. Send back `gtx16_test.txt` and `gtx16_layer.log` from the same folder.
+
+6. Then double-click **run_dx12_test.bat**. It runs a DirectX 12 program
+   through vkd3d-proton 3.2 and our layer. Send back `gtx16_dx12test.txt`,
+   `gtx16_dx12_layer.log` and `vkd3d.log`.
 
 Nothing is installed. The layer is only active for programs started by the
 `.bat` file.

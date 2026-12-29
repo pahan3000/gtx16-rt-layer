@@ -26,9 +26,20 @@ endif()
 
 add_library(gtx16_layer SHARED src/layer.cpp)
 target_link_libraries(gtx16_layer PRIVATE Vulkan::Headers)
+if(WIN32)
+    target_sources(gtx16_layer PRIVATE src/gtx16_layer.def)
+endif()
 
 add_executable(gtx16_test src/test.cpp)
 target_link_libraries(gtx16_test PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
+
+if(WIN32)
+    add_executable(gtx16_dx12test src/dx12test.cpp)
+    target_link_libraries(gtx16_dx12test PRIVATE dxgi dxguid)
+    if(MINGW)
+        target_link_options(gtx16_dx12test PRIVATE -static -municode)
+    endif()
+endif()
 
 if(MINGW)
     target_link_options(gtx16_layer PRIVATE -static)
