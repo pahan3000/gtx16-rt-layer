@@ -1,10 +1,14 @@
-// Stage 2: start DirectX 12 through the d3d12.dll next to this program (vkd3d-proton)
-// and print which ray tracing level it offers.
+// Starts DirectX 12 through the d3d12.dll next to this program (vkd3d-proton), builds two
+// placed objects, traces 256 rays with ray query and compares every answer with the CPU.
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include "dx12_shader.h"
+#include "expected.h"
+
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 static int fail(const char *why, long code = 0) {
@@ -12,7 +16,190 @@ static int fail(const char *why, long code = 0) {
     return 1;
 }
 
+// A buffer in the given kind of memory.
+static ID3D12Resource *make_buffer(ID3D12Device *device, D3D12_HEAP_TYPE heap, UINT64 size,
+                                   D3D12_RESOURCE_STATES state,
+                                   D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_HEAP_PROPERTIES where = {};
+    where.Type = heap;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+    ID3D12Resource *buffer = nullptr;
+    device->CreateCommittedResource(&where, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                    IID_PPV_ARGS(&buffer));
+    return buffer;
+}
+
+static void barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *buffer) {
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.UAV.pResource = buffer;
+    list->ResourceBarrier(1, &b);
+}
+
+// Builds the scene, traces the rays twice (the objects move in between) and checks them.
+static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize) {
+#define OK(call) \
+    if (HRESULT r = (call); FAILED(r)) return fail(#call, r)
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    D3D12_ROOT_SIGNATURE_DESC root_desc = {2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob *blob = nullptr;
+    OK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+    ID3D12RootSignature *root = nullptr;
+    OK(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                   IID_PPV_ARGS(&root)));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {};
+    pipeline_desc.pRootSignature = root;
+    pipeline_desc.CS = {kRayShader, sizeof(kRayShader)};
+    ID3D12PipelineState *pipeline = nullptr;
+    OK(device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline)));
+    std::printf("Ray query shader accepted: yes\n");
+
+    const UINT triangles = sizeof(kScene) / sizeof(kScene[0]), half = triangles / 2;
+    const auto read = D3D12_RESOURCE_STATE_GENERIC_READ;
+    ID3D12Resource *vertices = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, triangles * 36, read);
+    ID3D12Resource *indices = make_buffer(device, D3D12_HEAP_TYPE_UPLOAD, triangles * 12, read);
+    ID3D12Resource *instances = make_buffer(
+        device, D3D12_HEAP_TYPE_UPLOAD, 2 * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), read);
+    const UINT64 size = 256 * 4 * sizeof(float);
+    ID3D12Resource *results =
+        make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *readback = make_buffer(device, D3D12_HEAP_TYPE_READBACK, size,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!vertices || !indices || !instances || !results || !readback)
+        return fail("could not make the buffers");
+    float *vertex = nullptr;
+    UINT *index = nullptr;
+    D3D12_RAYTRACING_INSTANCE_DESC *object = nullptr;
+    OK(vertices->Map(0, nullptr, (void **)&vertex));
+    OK(indices->Map(0, nullptr, (void **)&index));
+    OK(instances->Map(0, nullptr, (void **)&object));
+    for (UINT i = 0; i < triangles * 3; i++) {  // the same two objects as the Vulkan test
+        const float *p = kScene[i / 3] + (i % 3) * 3;
+        const bool first = i < half * 3;
+        const UINT base = first ? 0 : half * 3;
+        const UINT n = first ? half * 3 : (triangles - half) * 3;
+        const UINT slot = base + n - 1 - (i - base);
+        const float x = -p[0], y = p[1];
+        vertex[slot * 3] = first ? p[0] : y - 0.25f;
+        vertex[slot * 3 + 1] = first ? p[1] : 0.5f - x;
+        vertex[slot * 3 + 2] = p[2];
+        index[i] = slot - base;
+    }
+
+    D3D12_RAYTRACING_GEOMETRY_DESC geometry[2] = {};
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC builds[3] = {};
+    ID3D12Resource *built[3] = {};
+    for (int i = 0; i < 3; i++) {
+        auto &in = builds[i].Inputs;
+        in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        if (i < 2) {
+            auto &mesh = geometry[i].Triangles;
+            geometry[i].Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            geometry[i].Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+            mesh.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+            mesh.IndexFormat = DXGI_FORMAT_R32_UINT;
+            mesh.VertexCount = mesh.IndexCount = (i ? triangles - half : half) * 3;
+            mesh.VertexBuffer = {vertices->GetGPUVirtualAddress() + i * half * 36, 12};
+            mesh.IndexBuffer = indices->GetGPUVirtualAddress() + i * half * 12;
+            in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            in.NumDescs = 1;
+            in.pGeometryDescs = &geometry[i];
+        } else {
+            in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            in.NumDescs = 2;
+            in.InstanceDescs = instances->GetGPUVirtualAddress();
+        }
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO need = {};
+        device->GetRaytracingAccelerationStructurePrebuildInfo(&in, &need);
+        built[i] = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, need.ResultDataMaxSizeInBytes,
+                               D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ID3D12Resource *scratch = make_buffer(
+            device, D3D12_HEAP_TYPE_DEFAULT, need.ScratchDataSizeInBytes,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (!built[i] || !scratch) return fail("could not make the build buffers");
+        builds[i].DestAccelerationStructureData = built[i]->GetGPUVirtualAddress();
+        builds[i].ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+    }
+    // Object 1 is mirrored. Object 2 is turned a quarter and moved.
+    const float place[2][3][4] = {{{-1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}},
+                                  {{0, -1, 0, 0.5f}, {1, 0, 0, 0.25f}, {0, 0, 1, 0}}};
+    for (int i = 0; i < 2; i++) {
+        object[i] = {};
+        std::memcpy(object[i].Transform, place[i], sizeof(place[i]));
+        object[i].InstanceMask = 0xff;
+        object[i].AccelerationStructure = builds[i].DestAccelerationStructureData;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC queue_desc = {};
+    ID3D12CommandQueue *queue = nullptr;
+    OK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
+    ID3D12CommandAllocator *memory = nullptr;
+    OK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&memory)));
+    ID3D12GraphicsCommandList4 *list = nullptr;
+    OK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, memory, nullptr,
+                                 IID_PPV_ARGS(&list)));
+    for (int i = 0; i < 3; i++) {
+        list->BuildRaytracingAccelerationStructure(&builds[i], 0, nullptr);
+        barrier(list, built[i]);
+    }
+    list->SetComputeRootSignature(root);
+    list->SetPipelineState(pipeline);
+    list->SetComputeRootShaderResourceView(0, builds[2].DestAccelerationStructureData);
+    list->SetComputeRootUnorderedAccessView(1, results->GetGPUVirtualAddress());
+    list->Dispatch(4, 1, 1);
+    D3D12_RESOURCE_BARRIER to_copy = {};
+    to_copy.Transition = {results, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &to_copy);
+    list->CopyBufferRegion(readback, 0, results, 0, size);
+    std::swap(to_copy.Transition.StateBefore, to_copy.Transition.StateAfter);
+    list->ResourceBarrier(1, &to_copy);
+    OK(list->Close());
+
+    ID3D12Fence *fence = nullptr;
+    OK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    int wrong = 0;
+    for (int frame = 0; frame < 2; frame++) {
+        const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
+        for (int i = 0; i < 2; i++)
+            for (int k = 0; k < 3; k++) object[i].Transform[k][3] = place[i][k][3] + shift[k];
+        ID3D12CommandList *const lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        OK(queue->Signal(fence, frame + 1));
+        OK(fence->SetEventOnCompletion(frame + 1, nullptr));  // waits here
+        float *data = nullptr;
+        OK(readback->Map(0, nullptr, (void **)&data));
+        int right = 0, hits = 0;
+        for (int i = 0; i < 256; i++) {
+            float t, u, v;
+            const bool hit = expected(i, shift, &t, &u, &v);
+            const float *r = data + i * 4;
+            if (!hit) t = u = v = 0;
+            right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&
+                     std::fabs(r[1] - u) < 0.001f && std::fabs(r[2] - v) < 0.001f;
+            hits += r[3] == 1.0f;
+        }
+        readback->Unmap(0, nullptr);
+        std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
+                    frame ? "after moving" : "with 2 objects", right, hits);
+        wrong += 256 - right;
+    }
+    return wrong == 0 ? 0 : fail("the traced rays are wrong");  // the process ends next
+#undef OK
+}
+
 int wmain() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // keep the text if something crashes
     wchar_t exe[MAX_PATH];
     const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
     if (!length || length >= MAX_PATH) return fail("folder path is too long");
@@ -34,13 +221,14 @@ int wmain() {
         DXGI_ADAPTER_DESC1 desc;
         current->GetDesc1(&desc);
         std::printf("Found GPU: %ls\n", desc.Description);
-        if (!adapter && desc.VendorId == 0x10de) adapter = current;  // NVIDIA
+        if (!adapter && (desc.VendorId == 0x10de || GetEnvironmentVariableW(L"GTX16_ANY_GPU", nullptr, 0)))
+            adapter = current;  // NVIDIA (any GPU for testing without one)
         else current->Release();
     }
     if (!adapter) return fail("no NVIDIA GPU found");
 
     ID3D12Device *device = nullptr;
-    hr = create(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
+    hr = create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
     if (FAILED(hr)) return fail("could not create the DirectX 12 device", hr);
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options = {};
@@ -51,6 +239,16 @@ int wmain() {
         std::printf("Ray tracing: DXR %d.%d\n", tier / 10, tier % 10);
     else
         std::printf("Ray tracing: none\n");
+
+    auto serialize = reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
+        reinterpret_cast<void *>(GetProcAddress(lib, "D3D12SerializeRootSignature")));
+    ID3D12Device5 *device5 = nullptr;
+    if (tier >= 11 && serialize && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device5)))) {
+        if (run_rays(device5, serialize)) return 1;
+        device5->Release();
+    } else {
+        return fail("no ray query (DXR 1.1) to test with");
+    }
 
     device->Release();
     adapter->Release();
