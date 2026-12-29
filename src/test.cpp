@@ -321,6 +321,8 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
 #undef D
 }
 
+#include "bench.h"
+
 int main() {
     auto gipa = (PFN_vkGetInstanceProcAddr)load_vulkan();
     if (!gipa) return fail("Vulkan is not installed");
@@ -478,6 +480,11 @@ int main() {
         if (vkGetDeviceProcAddr(device, "vkGtx16Triangle") &&
             run_rays(instance, gpu, device, pipeline, layout, set, qci.queueFamilyIndex, gipa,
                      vkGetDeviceProcAddr))
+            return 1;
+        const char *bench = std::getenv("GTX16_BENCH");
+        if (bench && *bench == '1' && vkGetDeviceProcAddr(device, "vkGtx16Triangle") &&
+            run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex, gipa,
+                      vkGetDeviceProcAddr))
             return 1;
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyShaderModule(device, pci.stage.module, nullptr);
