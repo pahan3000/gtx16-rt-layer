@@ -27,6 +27,8 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 
 ## Limits
 
+- Experimental. You use it at your own risk. The author takes no responsibility for crashes,
+  lost saves, account bans or any other damage.
 - Offline use only. **Do not use it while anti-cheat is running.**
   Nothing here bypasses anti-cheat and nothing will.
 - Gears of War: E-Day was the first idea, but it uses Easy Anti-Cheat,
