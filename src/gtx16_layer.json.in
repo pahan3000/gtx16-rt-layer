@@ -1,0 +1,11 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_GTX16_rt",
+        "type": "GLOBAL",
+        "library_path": "@LAYER_PATH@",
+        "api_version": "1.3.0",
+        "implementation_version": "1",
+        "description": "GTX 16 ray tracing layer (stage 1: logging only)"
+    }
+}

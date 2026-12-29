@@ -1,0 +1,23 @@
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cmake -B build -A x64
+      - run: cmake --build build --config Release
+      - name: Collect files
+        run: |
+          mkdir out
+          copy build/Release/gtx16_layer.dll out/
+          copy build/Release/gtx16_layer.json out/
+          copy build/Release/gtx16_test.exe out/
+          copy scripts/run_test.bat out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gtx16-windows
+          path: out/
+          if-no-files-found: error
