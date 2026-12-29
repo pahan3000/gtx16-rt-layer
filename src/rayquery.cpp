@@ -1,16 +1,24 @@
 #include "rayquery.h"
 
+#include "trace_lib.h"
+
 #include <cstring>
+#include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 
 namespace {
 enum : uint32_t {
-    OpExtension = 10, OpCapability = 17, OpTypeStruct = 30, OpConstantNull = 46,
-    OpFunction = 54, OpCopyObject = 83,
+    OpExtension = 10, OpExtInstImport = 11, OpCapability = 17, OpTypeVoid = 19, OpTypeInt = 21,
+    OpTypeVector = 23, OpTypeStruct = 30, OpTypeFunction = 33, OpConstant = 43, OpConstantNull = 46,
+    OpFunction = 54, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62,
+    OpDecorate = 71, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpCopyObject = 83,
+    OpConvertFToU = 109, OpConvertFToS = 110, OpLabel = 248,
+    OpTraceRay = 4445, OpTypeAccelerationStructure = 5341,
     OpTypeRayQuery = 4472, OpInitialize = 4473, OpTerminate = 4474, OpGenerate = 4475,
     OpConfirm = 4476, OpProceed = 4477, OpGetType = 4479, OpGetVertexPositions = 5340,
-    OpGetFirst = 6016, OpGetLast = 6032,
+    OpGetFirst = 6016, OpGetT = 6018, OpGetBarycentrics = 6024, OpGetLast = 6032,
     CapRayQuery = 4472, CapRayTracing = 4479, CapRayQueryPositionFetch = 5391,
 };
 
@@ -20,91 +28,242 @@ bool is_getter(uint32_t op) {
            (op >= OpGetFirst && op <= OpGetLast);
 }
 
+// Types that may only be declared once in a shader.
+bool is_unique_type(uint32_t op) { return (op >= OpTypeVoid && op <= OpTypeVector) || op == OpTypeFunction; }
+
 std::string text_of(const uint32_t *words, uint32_t count) {
     const char *s = reinterpret_cast<const char *>(words);
     size_t n = 0;
     while (n < count * 4 && s[n]) n++;
     return std::string(s, n);
 }
+
+using Words = std::vector<uint32_t>;
+
+void emit(Words &to, uint32_t op, std::initializer_list<uint32_t> args) {
+    to.push_back(uint32_t(args.size() + 1) << 16 | op);
+    to.insert(to.end(), args);
+}
+
+void emit_text(Words &to, uint32_t op, const uint32_t *id, const char *text) {
+    Words name(std::strlen(text) / 4 + 1, 0);
+    std::memcpy(name.data(), text, std::strlen(text));
+    to.push_back(uint32_t(1 + (id ? 1 : 0) + name.size()) << 16 | op);
+    if (id) to.push_back(*id);
+    to.insert(to.end(), name.begin(), name.end());
+}
 }  // namespace
 
-bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out) {
+bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
+                      bool triangle) {
     const size_t words = bytes / 4;
     if (!code || words < 5 || code[0] != 0x07230203u) return false;
 
-    // First pass: is it needed, and what is already declared?
+    // First pass: is it needed, and what is already there?
     bool uses = false, has_tracing_cap = false, has_tracing_ext = false;
+    uint32_t ext_id = 0;
+    std::map<Words, uint32_t> types;                  // unique types: {op, operands} -> id
+    std::unordered_map<uint32_t, uint32_t> numbers;   // constant id -> value
+    std::unordered_map<uint32_t, bool> int_signed;    // int type id -> signed
+    std::set<uint32_t> scenes, still_needed;          // acceleration structures
     for (size_t i = 5; i < words;) {
         const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
         if (!count || i + count > words) return false;  // broken shader: leave it alone
+        const uint32_t *w = code + i;
         if (op == OpCapability && count == 2) {
-            uses |= code[i + 1] == CapRayQuery;
-            has_tracing_cap |= code[i + 1] == CapRayTracing;
+            uses |= w[1] == CapRayQuery;
+            has_tracing_cap |= w[1] == CapRayTracing;
         } else if (op == OpExtension) {
-            has_tracing_ext |= text_of(code + i + 1, count - 1) == "SPV_KHR_ray_tracing";
-        } else if (op == OpFunction) {
-            break;
+            has_tracing_ext |= text_of(w + 1, count - 1) == "SPV_KHR_ray_tracing";
+        } else if (op == OpExtInstImport && count > 2) {
+            if (text_of(w + 2, count - 2) == "GLSL.std.450") ext_id = w[1];
+        } else if (is_unique_type(op) && count >= 2) {
+            Words k{op};
+            k.insert(k.end(), w + 2, w + count);
+            types[k] = w[1];
+            if (op == OpTypeInt && count == 4) int_signed[w[1]] = w[3] != 0;
+        } else if (op == OpConstant && count == 4) {
+            numbers[w[2]] = w[3];
+        } else if (op == OpInitialize && count >= 3) {
+            scenes.insert(w[2]);
+        } else if (op == OpTraceRay && count >= 2) {
+            still_needed.insert(w[1]);
         }
         i += count;
     }
     if (!uses) return false;
+    for (uint32_t id : still_needed) scenes.erase(id);
 
-    std::vector<uint32_t> result(code, code + 5), constants, body;
-    std::unordered_map<uint32_t, uint32_t> zero_of;  // type id -> "all zero" constant id
     uint32_t bound = code[3];
-    bool in_functions = false, extension_added = false;
 
-    auto copy = [&](std::vector<uint32_t> &to, size_t i, uint32_t count) {
-        to.insert(to.end(), code + i, code + i + count);
-    };
-
-    // Acceleration structures stay, so the shader needs the ray tracing capability instead.
-    if (!has_tracing_cap) {
-        result.push_back(2u << 16 | OpCapability);
-        result.push_back(CapRayTracing);
+    // Add our tracing code (src/trace.comp), with its ids moved out of the way.
+    Words lib_types, lib_globals, lib_body;
+    std::unordered_map<uint32_t, uint32_t> moved;  // id in the library -> id here
+    uint32_t lib_base = 0, float_type = 0, vec2_type = 0, vec4_type = 0;
+    const bool new_ext = triangle && !ext_id;
+    if (triangle) {
+        lib_base = bound;
+        bound += kLibBound;
+        auto id = [&](uint32_t lib_id) {
+            auto found = moved.find(lib_id);
+            return found != moved.end() ? found->second : lib_base + lib_id;
+        };
+        if (ext_id) moved[kLibExt] = ext_id;
+        auto copy_lib = [&](const uint32_t *table, size_t size, bool globals) {
+            for (size_t i = 0; i < size;) {
+                const uint32_t mask = table[i++], count = table[i] >> 16, op = table[i] & 0xffff;
+                Words w(table + i, table + i + count);
+                i += count;
+                for (uint32_t k = 1; k < count && k < 32; k++)
+                    if (mask >> k & 1) w[k] = id(w[k]);
+                if (globals && is_unique_type(op)) {
+                    Words key{op};
+                    key.insert(key.end(), w.begin() + 2, w.end());
+                    auto found = types.find(key);
+                    if (found != types.end()) {
+                        moved[table[i - count + 1]] = found->second;
+                        continue;
+                    }
+                    types[key] = w[1];
+                    Words &to = op == OpTypeFunction ? lib_globals : lib_types;
+                    to.insert(to.end(), w.begin(), w.end());
+                } else {
+                    Words &to = globals ? lib_globals : lib_body;
+                    to.insert(to.end(), w.begin(), w.end());
+                }
+            }
+        };
+        copy_lib(kLibGlobals, sizeof(kLibGlobals) / 4, true);
+        copy_lib(kLibBody, sizeof(kLibBody) / 4, false);
+        auto type_of = [&](Words key) {
+            uint32_t &found = types[key];
+            if (!found) {
+                found = bound++;
+                lib_types.push_back(uint32_t(key.size() + 1) << 16 | key[0]);
+                lib_types.push_back(found);
+                lib_types.insert(lib_types.end(), key.begin() + 1, key.end());
+            }
+            return found;
+        };
+        float_type = type_of({22, 32});
+        vec2_type = type_of({OpTypeVector, float_type, 2});
+        vec4_type = type_of({OpTypeVector, float_type, 4});
     }
+
+    Words head(code, code + 5), hoisted, rest, constants, body;
+    std::unordered_map<uint32_t, uint32_t> zero_of;  // type id -> "all zero" constant id
+    std::set<uint32_t> dropped;
+    uint32_t query_type = 0, vars[4] = {};
+    bool in_functions = false, extension_added = false, import_added = false, types_started = false;
+    bool need_vars = false;
+
+    // Acceleration structures stay declared, so the shader needs this capability instead.
+    if (!has_tracing_cap) emit(head, OpCapability, {CapRayTracing});
 
     for (size_t i = 5; i < words;) {
         const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
-        if (!count || i + count > words) return false;
-        if (op == OpFunction) in_functions = true;
-        std::vector<uint32_t> &to = in_functions ? body : result;
+        const uint32_t *w = code + i;
+        i += count;
 
         // The new extension goes right after the last capability.
         if (op != OpCapability && !has_tracing_ext && !extension_added) {
-            uint32_t name[5] = {};
-            std::memcpy(name, "SPV_KHR_ray_tracing", 20);
-            result.push_back(6u << 16 | OpExtension);
-            result.insert(result.end(), name, name + 5);
+            emit_text(head, OpExtension, nullptr, "SPV_KHR_ray_tracing");
             extension_added = true;
         }
+        if (new_ext && !import_added && op != OpCapability && op != OpExtension &&
+            op != OpExtInstImport) {
+            const uint32_t id = lib_base + kLibExt;
+            emit_text(head, OpExtInstImport, &id, "GLSL.std.450");
+            import_added = true;
+        }
+        if (op == OpFunction) in_functions = true;
+        types_started |= (op >= OpTypeVoid && op <= 52) || op == OpTypeRayQuery ||
+                         op == OpTypeAccelerationStructure || in_functions;
+
+        std::vector<uint32_t> &to = in_functions ? body : types_started ? rest : head;
+        auto keep = [&] { to.insert(to.end(), w, w + count); };
 
         if (op == OpCapability && count == 2 &&
-            (code[i + 1] == CapRayQuery || code[i + 1] == CapRayQueryPositionFetch)) {
+            (w[1] == CapRayQuery || w[1] == CapRayQueryPositionFetch)) {
             // dropped
-        } else if (op == OpExtension && text_of(code + i + 1, count - 1) == "SPV_KHR_ray_query") {
+        } else if (op == OpExtension && text_of(w + 1, count - 1) == "SPV_KHR_ray_query") {
             // dropped
+        } else if (op >= OpTypeVoid && op <= OpTypeVector) {
+            hoisted.insert(hoisted.end(), w, w + count);  // declared first, so our code can use them
         } else if (op == OpTypeRayQuery && count == 2) {
-            to.push_back(2u << 16 | OpTypeStruct);  // an empty struct keeps variables valid
-            to.push_back(code[i + 1]);
+            query_type = w[1];
+            if (triangle)
+                emit(to, OpTypeStruct, {w[1], vec4_type});
+            else
+                emit(to, OpTypeStruct, {w[1]});  // an empty struct keeps variables valid
+        } else if (op == OpFunction) {
+            need_vars = triangle;
+            keep();
+        } else if (op == OpLabel && need_vars) {
+            keep();
+            for (int k = 0; k < 4; k++) {
+                vars[k] = bound++;
+                emit(to, OpVariable, {lib_base + kLibParams[k], vars[k], 7 /* Function */});
+            }
+            need_vars = false;
+        } else if (op == OpLoad && count >= 4 && scenes.count(w[2])) {
+            dropped.insert(w[2]);  // the scene is not read any more
+        } else if (op == OpInitialize && count == 9) {
+            if (triangle) {
+                const uint32_t args[4] = {w[5], w[6], w[7], w[8]};
+                for (int k = 0; k < 4; k++) emit(to, OpStore, {vars[k], args[k]});
+                const uint32_t hit = bound++, state = bound++;
+                emit(to, OpFunctionCall, {vec4_type, hit, lib_base + kLibFunction, vars[0], vars[1],
+                                          vars[2], vars[3]});
+                emit(to, OpCompositeConstruct, {query_type, state, hit});
+                emit(to, OpStore, {w[1], state});
+            }
         } else if (op == OpInitialize || op == OpTerminate || op == OpGenerate || op == OpConfirm) {
             // nothing to do without a real search
         } else if (is_getter(op) && count >= 4) {
-            const uint32_t type = code[i + 1], id = code[i + 2];
-            uint32_t &zero = zero_of[type];
-            if (!zero) {
-                zero = bound++;
-                constants.insert(constants.end(), {3u << 16 | OpConstantNull, type, zero});
+            const uint32_t type = w[1], id = w[2];
+            const bool committed = count >= 5 && numbers.count(w[4]) && numbers[w[4]] == 1;
+            if (triangle && committed &&
+                (op == OpGetType || op == OpGetT || op == OpGetBarycentrics)) {
+                const uint32_t state = bound++;
+                emit(to, OpLoad, {query_type, state, w[3]});
+                auto part = [&](uint32_t result, uint32_t index) {
+                    emit(to, OpCompositeExtract, {float_type, result, state, 0, index});
+                };
+                if (op == OpGetT) {
+                    part(id, 0);
+                } else if (op == OpGetBarycentrics) {
+                    const uint32_t u = bound++, v = bound++;
+                    part(u, 1);
+                    part(v, 2);
+                    emit(to, OpCompositeConstruct, {type, id, u, v});
+                } else {
+                    const uint32_t kind = bound++;
+                    part(kind, 3);
+                    emit(to, int_signed[type] ? OpConvertFToS : OpConvertFToU, {type, id, kind});
+                }
+            } else {
+                uint32_t &zero = zero_of[type];
+                if (!zero) {
+                    zero = bound++;
+                    emit(constants, OpConstantNull, {type, zero});
+                }
+                emit(to, OpCopyObject, {type, id, zero});
             }
-            to.insert(to.end(), {4u << 16 | OpCopyObject, type, id, zero});
         } else {
-            copy(to, i, count);
+            keep();
         }
-        i += count;
     }
-    result[3] = bound;
-    result.insert(result.end(), constants.begin(), constants.end());
-    result.insert(result.end(), body.begin(), body.end());
-    out = std::move(result);
+
+    // Remove notes about the values we no longer make.
+    Words notes(head.begin(), head.begin() + 5);
+    for (size_t i = 5; i < head.size(); i += head[i] >> 16) {
+        if (((head[i] & 0xffff) == OpDecorate || (head[i] & 0xffff) == 5 /* OpName */) && dropped.count(head[i + 1])) continue;
+        notes.insert(notes.end(), head.begin() + i, head.begin() + i + (head[i] >> 16));
+    }
+    notes[3] = bound;
+    for (const Words *part : {&hoisted, &lib_types, &lib_globals, &rest, &constants, &body, &lib_body})
+        notes.insert(notes.end(), part->begin(), part->end());
+    out = std::move(notes);
     return true;
 }

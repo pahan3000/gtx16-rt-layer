@@ -1,0 +1,63 @@
+# Turns src/trace.comp into src/trace_lib.h. Needs glslangValidator and spirv-dis.
+# Only needed by developers: the result is kept in the project.
+import re, subprocess, tempfile, os
+
+root = os.path.join(os.path.dirname(__file__), "..")
+spv = os.path.join(tempfile.mkdtemp(), "t.spv")
+subprocess.run(["glslangValidator", "--target-env", "vulkan1.2", os.path.join(root, "src/trace.comp"),
+                "-o", spv], check=True, stdout=subprocess.DEVNULL)
+text = subprocess.run(["spirv-dis", "--raw-id", "--no-header", "--no-indent", spv],
+                      check=True, capture_output=True, text=True).stdout
+words = list(memoryview(open(spv, "rb").read()).cast("I"))
+
+ins, i = [], 5
+for line in text.splitlines():
+    n = words[i] >> 16
+    tokens = line.split()
+    result = None
+    if len(tokens) > 1 and tokens[1] == "=":
+        result, tokens = tokens[0], tokens[2:]
+    name, args = tokens[0], tokens[1:]
+    # Which words of this instruction are ids?
+    order = list(args)
+    if result:
+        typed = not name.startswith(("OpType", "OpLabel", "OpExtInstImport", "OpString"))
+        order.insert(1 if typed else 0, result)
+    mask = sum(1 << (k + 1) for k, a in enumerate(order) if a.startswith("%"))
+    ins.append((name, words[i:i + n], mask, result))
+    i += n
+
+entry = next(w[2] for name, w, _, _ in ins if name == "OpEntryPoint")
+ext = next(w[1] for name, w, _, _ in ins if name == "OpExtInstImport")
+globals_, body, state = [], [], None
+for name, w, mask, _ in ins:
+    if name == "OpFunction":
+        state = "main" if w[2] == entry else "lib"
+        if state == "lib":
+            function, function_type = w[2], w[4]
+    if state is None and name.startswith(("OpType", "OpConstant")):
+        globals_.append((w, mask))
+    if state == "lib":
+        assert len(w) < 32, name
+        body.append((w, mask))
+    if name == "OpFunctionEnd":
+        state = "done"
+
+# Parameter types of the function, so the caller can make matching variables.
+params = next(w[3:] for w, _ in globals_ if w[0] & 0xffff == 33 and w[1] == function_type)
+
+def table(label, rows):
+    out = "static const uint32_t %s[] = {\n" % label
+    for w, mask in rows:
+        out += "    0x%x, %s,\n" % (mask, ", ".join("0x%x" % x for x in w))
+    return out + "};\n"
+
+with open(os.path.join(root, "src/trace_lib.h"), "w", newline="\n") as f:
+    f.write("// Made from trace.comp by scripts/make_trace.py. Do not edit.\n"
+            "// Each instruction: a mask of the words that are ids, then its words.\n"
+            "#pragma once\n#include <cstdint>\n\n")
+    f.write("static const uint32_t kLibBound = %d;\n" % words[3])
+    f.write("static const uint32_t kLibExt = %d;\n" % ext)
+    f.write("static const uint32_t kLibFunction = %d;\n" % function)
+    f.write("static const uint32_t kLibParams[4] = {%s};\n\n" % ", ".join(map(str, params)))
+    f.write(table("kLibGlobals", globals_) + "\n" + table("kLibBody", body))

@@ -2,6 +2,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -25,6 +26,130 @@ static void *load_vulkan() {
 static int fail(const char *why) {
     std::printf("RESULT: FAIL - %s\n", why);
     return 1;
+}
+
+// The right answer for ray number i, worked out here on the CPU.
+// The triangle is (-0.5,-0.5,0) (0.5,-0.5,0) (0,0.5,0); ray i starts at (x,y,-1) and goes forward.
+static bool expected(int i, float *t, float *u, float *v) {
+    const float x = (i % 16 + 0.37f) / 8.0f - 1.0f;
+    const float y = (i / 16 + 0.53f) / 8.0f - 1.0f;
+    *v = y + 0.5f;                  // weight of the top corner
+    *u = x + 0.5f - *v * 0.5f;      // weight of the right corner
+    *t = 1.0f;
+    return *u >= 0 && *v >= 0 && *u + *v <= 1;
+}
+
+// Runs the 256 rays on the GPU and compares every answer.
+static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, VkPipeline pipeline,
+                    VkPipelineLayout layout, VkDescriptorSetLayout set_layout, uint32_t family,
+                    PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    auto memory_props = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
+        instance, "vkGetPhysicalDeviceMemoryProperties");
+#define D(name) auto name = (PFN_##name)gdpa(device, #name)
+    D(vkCreateBuffer); D(vkDestroyBuffer); D(vkGetBufferMemoryRequirements); D(vkAllocateMemory);
+    D(vkFreeMemory); D(vkBindBufferMemory); D(vkMapMemory); D(vkCreateDescriptorPool);
+    D(vkDestroyDescriptorPool); D(vkAllocateDescriptorSets); D(vkUpdateDescriptorSets);
+    D(vkCreateCommandPool); D(vkDestroyCommandPool); D(vkAllocateCommandBuffers);
+    D(vkBeginCommandBuffer); D(vkEndCommandBuffer); D(vkCmdBindPipeline);
+    D(vkCmdBindDescriptorSets); D(vkCmdDispatch); D(vkCmdPipelineBarrier); D(vkGetDeviceQueue);
+    D(vkQueueSubmit); D(vkQueueWaitIdle);
+#define OK(call) if ((call) != VK_SUCCESS) return fail("triangle test: " #call)
+
+    const VkDeviceSize size = 256 * 4 * sizeof(float);
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBuffer buffer;
+    OK(vkCreateBuffer(device, &bci, nullptr, &buffer));
+    VkMemoryRequirements need;
+    vkGetBufferMemoryRequirements(device, buffer, &need);
+    VkPhysicalDeviceMemoryProperties types;
+    memory_props(gpu, &types);
+    const VkMemoryPropertyFlags wanted =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = need.size;
+    while (mai.memoryTypeIndex < types.memoryTypeCount &&
+           !((need.memoryTypeBits >> mai.memoryTypeIndex & 1) &&
+             (types.memoryTypes[mai.memoryTypeIndex].propertyFlags & wanted) == wanted))
+        mai.memoryTypeIndex++;
+    VkDeviceMemory memory;
+    OK(vkAllocateMemory(device, &mai, nullptr, &memory));
+    OK(vkBindBufferMemory(device, buffer, memory, 0));
+    float *data = nullptr;
+    OK(vkMapMemory(device, memory, 0, size, 0, (void **)&data));
+    for (int i = 0; i < 1024; i++) data[i] = -1.0f;
+
+    VkDescriptorPoolSize pool_size[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
+                                         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = pool_size;
+    VkDescriptorPool pool;
+    OK(vkCreateDescriptorPool(device, &dpci, nullptr, &pool));
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &set_layout;
+    VkDescriptorSet set;
+    OK(vkAllocateDescriptorSets(device, &dsai, &set));
+    VkDescriptorBufferInfo info{buffer, 0, size};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = 1;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpci.queueFamilyIndex = family;
+    VkCommandPool commands;
+    OK(vkCreateCommandPool(device, &cpci, nullptr, &commands));
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbai.commandPool = commands;
+    cbai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    OK(vkAllocateCommandBuffers(device, &cbai, &cmd));
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    OK(vkBeginCommandBuffer(cmd, &begin));
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    vkCmdDispatch(cmd, 4, 1, 1);
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &barrier, 0, nullptr, 0, nullptr);
+    OK(vkEndCommandBuffer(cmd));
+    VkQueue queue;
+    vkGetDeviceQueue(device, family, 0, &queue);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+    OK(vkQueueWaitIdle(queue));
+
+    int right = 0, hits = 0;
+    for (int i = 0; i < 256; i++) {
+        float t, u, v;
+        const bool hit = expected(i, &t, &u, &v);
+        const float *r = data + i * 4;
+        if (!hit) t = u = v = 0;
+        right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&
+                 std::fabs(r[1] - u) < 0.001f && std::fabs(r[2] - v) < 0.001f;
+        hits += r[3] == 1.0f;
+    }
+    std::printf("Triangle test: %d of 256 rays correct (%d hit)\n", right, hits);
+
+    vkDestroyCommandPool(device, commands, nullptr);
+    vkDestroyDescriptorPool(device, pool, nullptr);
+    vkDestroyBuffer(device, buffer, nullptr);
+    vkFreeMemory(device, memory, nullptr);
+    return right == 256 ? 0 : fail("the traced rays are wrong");
+#undef OK
+#undef D
 }
 
 int main() {
@@ -181,6 +306,10 @@ int main() {
             VK_SUCCESS)
             return fail("the driver rejected the ray query shader");
         std::printf("Ray query shader accepted: yes\n");
+        if (vkGetDeviceProcAddr(device, "vkGtx16Triangle") &&
+            run_rays(instance, gpu, device, pipeline, layout, set, qci.queueFamilyIndex, gipa,
+                     vkGetDeviceProcAddr))
+            return 1;
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyShaderModule(device, pci.stage.module, nullptr);
         vkDestroyPipelineLayout(device, layout, nullptr);

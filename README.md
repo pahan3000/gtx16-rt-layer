@@ -14,8 +14,9 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 
 1. A layer that only logs, and a small test program.
 2. Check that a DirectX 12 test program loads vkd3d-proton and the layer.
-3. **(now)** Report ray query and always answer "no hit".
-4. Real BVH and traversal, tested on one triangle.
+3. Report ray query and always answer "no hit".
+4. **(now)** Real BVH and traversal. Step 1, one fixed triangle traced in the shader, is done;
+   the BVH is not.
 5. Use it with a real program.
 6. Less memory, more speed.
 

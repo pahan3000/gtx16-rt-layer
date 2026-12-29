@@ -105,6 +105,12 @@ DeviceData device_of(VkDevice device) {
     return g_devices[key(device)];
 }
 
+// GTX16_TRIANGLE=1: trace against the test triangle instead of always missing.
+bool triangle_mode() {
+    const char *on = std::getenv("GTX16_TRIANGLE");
+    return on && *on == '1';
+}
+
 void count_rewrite(VkDevice device) {
     std::lock_guard<std::mutex> guard(g_lock);
     const unsigned n = ++g_devices[key(device)].ray_query_shaders;
@@ -127,7 +133,7 @@ struct InlineShaders {
             if (s->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) continue;
             auto *info = (VkShaderModuleCreateInfo *)s;
             std::vector<uint32_t> changed;
-            if (!remove_ray_query(info->pCode, info->codeSize, changed)) continue;
+            if (!remove_ray_query(info->pCode, info->codeSize, changed, triangle_mode())) continue;
             saved.push_back({info, info->pCode, info->codeSize});
             code.push_back(std::move(changed));
             info->pCode = code.back().data();  // moving the outer vector keeps this address
@@ -330,7 +336,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             else changed.pNext = s->pNext;
             break;
         }
-        logf("ray query: faked (every ray misses)");
+        logf("ray query: faked (%s)", triangle_mode() ? "one test triangle" : "every ray misses");
     }
 
     VkResult result = create(gpu, &changed, alloc, out);
@@ -384,7 +390,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
         logf("shader module #%u: %u bytes, ray query: %s", number, (unsigned)info->codeSize,
              ray ? "YES" : "no");
     std::vector<uint32_t> changed;
-    if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed))
+    if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, triangle_mode()))
         return next(device, info, alloc, out);
     count_rewrite(device);
     VkShaderModuleCreateInfo copy = *info;
@@ -452,7 +458,9 @@ VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevi
 }
 
 // The test program calls this to prove the layer is active.
-VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Stage() { return 3; }
+VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Stage() { return 4; }
+// Only found by the test program when rays really are traced against the test triangle.
+VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Triangle() { return 1; }
 
 #define HOOK(name, fn) \
     if (!std::strcmp(wanted, name)) return (PFN_vkVoidFunction)fn
@@ -468,6 +476,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     HOOK("vkCreateShaderModule", CreateShaderModule);
     HOOK("vkGtx16Stage", Gtx16Stage);
     HOOK("vkCreateComputePipelines", CreateComputePipelines);
+    if (!std::strcmp(wanted, "vkGtx16Triangle")) {
+        std::lock_guard<std::mutex> guard(g_lock);
+        return g_devices[key(device)].fake && triangle_mode() ? (PFN_vkVoidFunction)Gtx16Triangle
+                                                              : nullptr;
+    }
     HOOK("vkCreateGraphicsPipelines", CreateGraphicsPipelines);
     if (!std::strcmp(wanted, "vkCreateRayTracingPipelinesKHR"))
         return next(device, wanted) ? (PFN_vkVoidFunction)CreateRayTracingPipelinesKHR : nullptr;
