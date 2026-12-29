@@ -3,8 +3,12 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 // Stage 4, step 3: the ray tracing code that the layer adds to a shader.
 // Returns (distance, u, v, hit) of the closest hit. For a hit it also gives
-// ids = (triangle, object, custom index, shader table offset) and more.x = geometry.
-// Each triangle is 4 vec4: three corners (w of the first: its number) and the other four.// The BVH is in a buffer that the layer fills (src/capture.cpp):
+// ids = (triangle, object, custom index, shader table offset) more.x = geometry, more.y = 1 if the
+// front side was hit, and the object's matrix: place = 3 rows object to world, 3 rows back.
+
+// Each triangle is 4 vec4: three corners (w of the first: its number, w of the second: -1 if
+// its facing is turned around) and the other four. The matrices of the placed objects are at
+// a fixed place after the room for the triangles, 6 vec4 for each.// The BVH is in a buffer that the layer fills (src/capture.cpp):
 // v[0].x = number of nodes (0: no scene), then 2 vec4 per node, then 4 vec4 per triangle.
 // After changing this file run: python3 scripts/make_trace.py
 layout(local_size_x = 1) in;
@@ -13,9 +17,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sc
 // The layer puts the real address here. No pointer variable, so no extra SPIR-V rules apply.
 #define scene Scene(where)
 
-vec4 gtx16_trace(vec3 origin, float tmin, vec3 dir, float tmax, out vec4 ids, out vec4 more) {
+vec4 gtx16_trace(vec3 origin, float tmin, vec3 dir, float tmax, out vec4 ids, out vec4 more,
+                 out vec4 place[6]) {
     ids = vec4(0.0);
     more = vec4(0.0);
+    for (int k = 0; k < 6; k++) place[k] = vec4(0.0);
     uvec2 where = uvec2(0x11111111u, 0x22222222u);
     uint nodes = uint(scene.v[0].x);
     if (nodes == 0u) return vec4(0.0);
@@ -24,6 +30,7 @@ vec4 gtx16_trace(vec3 origin, float tmin, vec3 dir, float tmax, out vec4 ids, ou
     vec3 inv = 1.0 / mix(dir, vec3(1e-20), lessThan(abs(dir), vec3(1e-20)));
     vec4 best = vec4(0.0);
     uint hit = 0u;
+    float side = 0.0;
     uint stack[32];
     int top = 0;
     stack[0] = 0u;
@@ -62,17 +69,21 @@ vec4 gtx16_trace(vec3 origin, float tmin, vec3 dir, float tmax, out vec4 ids, ou
             tmax = t;  // from now on only closer hits count
             best = vec4(t, u, v, 1.0);
             hit = c;
+            side = det * scene.v[c + 1u].w;
         }
     }
     if (best.w != 0.0) {
         vec4 rest = scene.v[hit + 3u];
         ids = vec4(scene.v[hit].w, rest.xyz);
         more.x = rest.w;
+        more.y = side > 0.0 ? 1.0 : 0.0;
+        uint at = 1u + 1048576u * 6u + uint(rest.x) * 6u;  // as in capture.cpp
+        for (uint k = 0u; k < 6u; k++) place[k] = scene.v[at + k];
     }
     return best;
 }
 
 void main() {
-    vec4 ids, more;
-    gtx16_trace(vec3(0.0), 0.0, vec3(1.0), 1.0, ids, more);
+    vec4 ids, more, place[6];
+    gtx16_trace(vec3(0.0), 0.0, vec3(1.0), 1.0, ids, more, place);
 }

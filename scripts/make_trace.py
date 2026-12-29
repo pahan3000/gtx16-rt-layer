@@ -50,6 +50,9 @@ for name, w, mask, _ in ins:
 # Parameter types of the function, so the caller can make matching variables.
 params = next(w[3:] for w, _ in globals_ if w[0] & 0xffff == 33 and w[1] == function_type)
 
+# The type of the last parameter (the object's matrix), so the caller can keep it.
+pointed = next(w[3] for w, _ in globals_ if w[0] & 0xffff == 32 and w[1] == params[-1])
+
 # Only the notes about our types are needed.
 type_ids = {w[1] for w, _ in globals_ if w[0] & 0xffff in (29, 30, 32)}
 notes = [(w, mask) for w, mask in notes if w[1] in type_ids]
@@ -67,5 +70,6 @@ with open(os.path.join(root, "src/trace_lib.h"), "w", newline="\n") as f:
     f.write("static const uint32_t kLibBound = %d;\n" % words[3])
     f.write("static const uint32_t kLibExt = %d;\n" % ext)
     f.write("static const uint32_t kLibFunction = %d;\n" % function)
-    f.write("static const uint32_t kLibParams[6] = {%s};\n\n" % ", ".join(map(str, params)))
+    f.write("static const uint32_t kLibParams[%d] = {%s};\n" % (len(params), ", ".join(map(str, params))))
+    f.write("static const uint32_t kLibPlaceType = %d;\n\n" % pointed)
     f.write(table("kLibNotes", notes) + "\n" + table("kLibGlobals", globals_) + "\n" + table("kLibBody", body))

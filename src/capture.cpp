@@ -27,7 +27,10 @@ namespace {
 const uint32_t kMaxTriangles = 1 << 20, kLeaf = 4;  // as in build.comp and sort.comp
 const VkDeviceSize kMaxCopy = 64 << 20;  // most bytes copied for one build
 // Header, at most one node per triangle (2 vec4 each), 4 vec4 per triangle (see trace.comp).
-const VkDeviceSize kSceneBytes = (1 + VkDeviceSize(kMaxTriangles) * 6) * 16;
+// After the room for the triangles: two 3x4 matrices for each placed object.
+const uint32_t kMaxMatrices = 65536;
+const VkDeviceSize kMatricesAt = 1 + VkDeviceSize(kMaxTriangles) * 6;  // in vec4
+const VkDeviceSize kSceneBytes = (kMatricesAt + VkDeviceSize(kMaxMatrices) * 6) * 16;
 
 struct Buffer {
     VkDeviceSize size = 0, offset = 0;
@@ -47,6 +50,7 @@ struct Triangle {
     float p[3][3];
     uint32_t primitive, geometry;  // what the program calls this triangle
     uint32_t object, custom, offset;  // of the placed object; filled in for the scene
+    float facing;  // -1: the placed object turns the facing around
 };
 using Mesh = std::shared_ptr<const std::vector<Triangle>>;  // the triangles of one object
 // The GPU copies what the CPU cannot see into one of these, for one build.
@@ -271,6 +275,28 @@ const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle>
     return nullptr;
 }
 
+// Writes an object's matrix and the matrix back (3 rows of 4 each). Returns -1 if the placed
+// object turns front and back around: by mirroring, or because the program asks for it.
+float write_matrices(const VkAccelerationStructureInstanceKHR &instance, float *to) {
+    const auto &m = instance.transform.matrix;
+    float back[3][4] = {};
+    float cross[3][3];
+    for (int r = 0; r < 3; r++)
+        for (int k = 0; k < 3; k++)
+            cross[r][k] = m[(r + 1) % 3][(k + 1) % 3] * m[(r + 2) % 3][(k + 2) % 3] -
+                          m[(r + 1) % 3][(k + 2) % 3] * m[(r + 2) % 3][(k + 1) % 3];
+    const float det = m[0][0] * cross[0][0] + m[0][1] * cross[0][1] + m[0][2] * cross[0][2];
+    if (det != 0.0f)
+        for (int r = 0; r < 3; r++) {
+            for (int k = 0; k < 3; k++) back[r][k] = cross[k][r] / det;
+            back[r][3] = -(back[r][0] * m[0][3] + back[r][1] * m[1][3] + back[r][2] * m[2][3]);
+        }
+    std::memcpy(to, m, 48);
+    std::memcpy(to + 12, back, 48);
+    const bool flip = instance.flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+    return (det < 0.0f) != flip ? -1.0f : 1.0f;
+}
+
 // Writes the node for triangles [first, last) and its children. Layout: see trace.comp.
 uint32_t build_node(std::vector<Triangle> &tris, uint32_t first, uint32_t last, float *nodes,
                     uint32_t &used) {
@@ -354,9 +380,15 @@ void update_scene(Capture &c, const Build &build) {
             c.log("scene not updated: too many triangles");
             return;
         }
+        if (i >= kMaxMatrices) {
+            missing++;
+            continue;
+        }
+        const float facing = write_matrices(instance, c.scene + (kMatricesAt + i * 6) * 4);
         for (const Triangle &t : *mesh->second) {
             tris.push_back(moved(t, instance.transform.matrix));
             tris.back().object = i;
+            tris.back().facing = facing;
             tris.back().custom = instance.instanceCustomIndex;
             tris.back().offset = instance.instanceShaderBindingTableRecordOffset;
         }
@@ -368,7 +400,7 @@ void update_scene(Capture &c, const Build &build) {
     for (const Triangle &t : tris) {
         for (int p = 0; p < 3; p++, corner += 4) {
             std::memcpy(corner, t.p[p], 12);
-            corner[3] = p == 0 ? (float)t.primitive : 0.0f;
+            corner[3] = p == 0 ? (float)t.primitive : p == 1 ? t.facing : 0.0f;
         }
         const float rest[4] = {(float)t.object, (float)t.custom, (float)t.offset, (float)t.geometry};
         std::memcpy(corner, rest, 16);

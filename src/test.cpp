@@ -82,7 +82,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     D(vkQueueSubmit); D(vkQueueWaitIdle);
 #define OK(call) if ((call) != VK_SUCCESS) return fail("BVH test: " #call)
 
-    const VkDeviceSize size = 768 * 4 * sizeof(float);  // three results per ray
+    const VkDeviceSize size = 2304 * 4 * sizeof(float);  // nine results per ray
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -105,7 +105,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     OK(vkBindBufferMemory(device, buffer, memory, 0));
     float *data = nullptr;
     OK(vkMapMemory(device, memory, 0, size, 0, (void **)&data));
-    for (int i = 0; i < 768 * 4; i++) data[i] = -1.0f;
+    for (int i = 0; i < 2304 * 4; i++) data[i] = -1.0f;
 
     VkDescriptorPoolSize pool_size[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
                                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
@@ -302,11 +302,12 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         if (!together) OK(vkQueueSubmit(queue, 1, &first, VK_NULL_HANDLE));
         OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
-        int right = 0, hits = 0, named = 0;
+        int right = 0, hits = 0, named = 0, sided = 0, placed = 0;
         for (int i = 0; i < 256; i++) {
             float t, u, v;
             int which = 0;
-            const bool hit = expected(i, shift, &t, &u, &v, &which);
+            float det = 0;
+            const bool hit = expected(i, shift, &t, &u, &v, &which, &det);
             // Which object, geometry and triangle the program would call this one.
             float want[5] = {0, 0, 0, 0, 0};
             if (hit) {
@@ -322,6 +323,21 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
             }
             const float *ids = data + (256 + i) * 4;
             named += !std::memcmp(ids, want, 16) && data[(512 + i) * 4] == want[4];
+            // The front side is judged in the object's own space, so mirroring counts.
+            const bool front = hit && (which >= (int)half ? det : -det) > 0;
+            sided += data[(512 + i) * 4 + 1] == (front ? 1.0f : 0.0f);
+            // The matrix must be the object's, and the matrix back must undo it.
+            const float *to_world = data + (768 + i * 6) * 4, *back = to_world + 12;
+            bool same = true;
+            for (int r = 0; r < 3; r++)
+                for (int k = 0; k < 4; k++) {
+                    const float own = hit ? object_list[which >= (int)half].transform.matrix[r][k] : 0;
+                    same &= std::fabs(to_world[r * 4 + k] - own) < 0.001f;
+                    float round = k == 3 ? back[r * 4 + 3] : 0;
+                    for (int j = 0; j < 3; j++) round += back[r * 4 + j] * to_world[j * 4 + k];
+                    same &= std::fabs(round - (hit && r == k ? 1.0f : 0.0f)) < 0.001f;
+                }
+            placed += same;
             const float *r = data + i * 4;
             if (!hit) t = u = v = 0;
             right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&
@@ -331,7 +347,9 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
                     frame ? "after moving" : together ? "with 2 objects, built on the GPU" : "with 2 objects", right, hits);
         std::printf("  names the right triangle and object: %d of 256\n", named);
-        wrong += 256 - right + 256 - named;
+        std::printf("  right side of the triangle: %d of 256, object's position and rotation: %d of 256\n",
+                    sided, placed);
+        wrong += 1024 - right - named - sided - placed;
     }
 
     vkDestroyCommandPool(device, commands, nullptr);

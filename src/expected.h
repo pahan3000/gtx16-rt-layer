@@ -5,7 +5,7 @@
 
 // The right answer for ray number i, worked out here on the CPU by testing every triangle.
 // Ray i starts at (x,y,-1) and goes forward.
-static bool expected(int i, const float *shift, float *t, float *u, float *v, int *which) {
+static bool expected(int i, const float *shift, float *t, float *u, float *v, int *which, float *det_at = nullptr) {
     // Moving the whole scene is the same as moving the ray the other way.
     const double o[3] = {(i % 16 + 0.37f) / 8.0f - 1.0f - shift[0],
                          (i / 16 + 0.53f) / 8.0f - 1.0f - shift[1], -1.0 - shift[2]};
@@ -32,6 +32,7 @@ static bool expected(int i, const float *shift, float *t, float *u, float *v, in
         *v = (float)bv;
         hit = true;
         *which = number;
+        if (det_at) *det_at = (float)det;
     }
     return hit;
 }

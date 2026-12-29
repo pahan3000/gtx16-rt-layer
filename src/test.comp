@@ -1,7 +1,8 @@
 #version 460
 #extension GL_EXT_ray_query : require
 // The test's shader: 256 rays in a 16 x 16 grid, using ray query. For each ray it writes
-// (t, u, v, hit), then (triangle, object, custom index, shader table offset), then (geometry).
+// (t, u, v, hit), then (triangle, object, custom index, shader table offset), then (geometry, front side),
+// then 6 vec4 for each ray: the rows of the object's matrix and of the matrix back.
 // After changing this file run:
 //   glslangValidator --target-env vulkan1.2 --vn kRayQueryShader src/test.comp -o src/test_shader.h
 layout(local_size_x = 64) in;
@@ -24,6 +25,15 @@ void main() {
                    float(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
                    float(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
         more.x = float(rayQueryGetIntersectionGeometryIndexEXT(q, true));
+        more.y = float(rayQueryGetIntersectionFrontFaceEXT(q, true));
+        mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, true);
+        mat4x3 back = rayQueryGetIntersectionWorldToObjectEXT(q, true);
+        for (uint r = 0u; r < 3u; r++) {
+            result.v[768u + i * 6u + r] = vec4(to_world[0][r], to_world[1][r], to_world[2][r], to_world[3][r]);
+            result.v[771u + i * 6u + r] = vec4(back[0][r], back[1][r], back[2][r], back[3][r]);
+        }
+    } else {
+        for (uint r = 0u; r < 6u; r++) result.v[768u + i * 6u + r] = vec4(0.0);
     }
     result.v[i] = hit;
     result.v[256u + i] = ids;
