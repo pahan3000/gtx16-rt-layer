@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 
+#include "scene.h"
 #include "test_shader.h"
 
 #ifdef _WIN32
@@ -28,15 +29,31 @@ static int fail(const char *why) {
     return 1;
 }
 
-// The right answer for ray number i, worked out here on the CPU.
-// The triangle is (-0.5,-0.5,0) (0.5,-0.5,0) (0,0.5,0); ray i starts at (x,y,-1) and goes forward.
+// The right answer for ray number i, worked out here on the CPU by testing every triangle.
+// Ray i starts at (x,y,-1) and goes forward.
 static bool expected(int i, float *t, float *u, float *v) {
-    const float x = (i % 16 + 0.37f) / 8.0f - 1.0f;
-    const float y = (i / 16 + 0.53f) / 8.0f - 1.0f;
-    *v = y + 0.5f;                  // weight of the top corner
-    *u = x + 0.5f - *v * 0.5f;      // weight of the right corner
-    *t = 1.0f;
-    return *u >= 0 && *v >= 0 && *u + *v <= 1;
+    const double o[3] = {(i % 16 + 0.37f) / 8.0f - 1.0f, (i / 16 + 0.53f) / 8.0f - 1.0f, -1.0};
+    bool hit = false;
+    double best = 100.0;
+    for (const auto &tri : kScene) {
+        const double ax = tri[0], ay = tri[1], az = tri[2];
+        const double e1x = tri[3] - ax, e1y = tri[4] - ay, e1z = tri[5] - az;
+        const double e2x = tri[6] - ax, e2y = tri[7] - ay, e2z = tri[8] - az;
+        const double det = e1y * e2x - e1x * e2y;
+        if (std::fabs(det) < 1e-12) continue;
+        const double sx = o[0] - ax, sy = o[1] - ay, sz = o[2] - az;
+        const double bu = (sy * e2x - sx * e2y) / det;
+        const double qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+        const double bv = qz / det;
+        const double d = (e2x * qx + e2y * qy + e2z * qz) / det;
+        if (bu < 0 || bv < 0 || bu + bv > 1 || d < 0.001 || d > best) continue;
+        best = d;
+        *t = (float)d;
+        *u = (float)bu;
+        *v = (float)bv;
+        hit = true;
+    }
+    return hit;
 }
 
 // Runs the 256 rays on the GPU and compares every answer.
@@ -53,7 +70,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     D(vkBeginCommandBuffer); D(vkEndCommandBuffer); D(vkCmdBindPipeline);
     D(vkCmdBindDescriptorSets); D(vkCmdDispatch); D(vkCmdPipelineBarrier); D(vkGetDeviceQueue);
     D(vkQueueSubmit); D(vkQueueWaitIdle);
-#define OK(call) if ((call) != VK_SUCCESS) return fail("triangle test: " #call)
+#define OK(call) if ((call) != VK_SUCCESS) return fail("BVH test: " #call)
 
     const VkDeviceSize size = 256 * 4 * sizeof(float);
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -141,7 +158,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
                  std::fabs(r[1] - u) < 0.001f && std::fabs(r[2] - v) < 0.001f;
         hits += r[3] == 1.0f;
     }
-    std::printf("Triangle test: %d of 256 rays correct (%d hit)\n", right, hits);
+    std::printf("BVH test: %d of 256 rays correct (%d hit)\n", right, hits);
 
     vkDestroyCommandPool(device, commands, nullptr);
     vkDestroyDescriptorPool(device, pool, nullptr);

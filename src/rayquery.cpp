@@ -114,8 +114,8 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                 const uint32_t mask = table[i++], count = table[i] >> 16, op = table[i] & 0xffff;
                 Words w(table + i, table + i + count);
                 i += count;
-                for (uint32_t k = 1; k < count && k < 32; k++)
-                    if (mask >> k & 1) w[k] = id(w[k]);
+                for (uint32_t k = 1; k < count; k++)
+                    if (op == 44 /* OpConstantComposite: all ids */ || mask >> k & 1) w[k] = id(w[k]);
                 if (globals && is_unique_type(op)) {
                     Words key{op};
                     key.insert(key.end(), w.begin() + 2, w.end());

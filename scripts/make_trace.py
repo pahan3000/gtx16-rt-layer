@@ -24,6 +24,9 @@ for line in text.splitlines():
         typed = not name.startswith(("OpType", "OpLabel", "OpExtInstImport", "OpString"))
         order.insert(1 if typed else 0, result)
     mask = sum(1 << (k + 1) for k, a in enumerate(order) if a.startswith("%"))
+    # The mask has 32 bits. Only long constant lists may be longer: all their words are ids.
+    assert n <= 32 or name == "OpConstantComposite", name
+    mask &= 0xffffffff
     ins.append((name, words[i:i + n], mask, result))
     i += n
 
@@ -38,7 +41,6 @@ for name, w, mask, _ in ins:
     if state is None and name.startswith(("OpType", "OpConstant")):
         globals_.append((w, mask))
     if state == "lib":
-        assert len(w) < 32, name
         body.append((w, mask))
     if name == "OpFunctionEnd":
         state = "done"

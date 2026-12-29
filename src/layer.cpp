@@ -105,7 +105,7 @@ DeviceData device_of(VkDevice device) {
     return g_devices[key(device)];
 }
 
-// GTX16_TRIANGLE=1: trace against the test triangle instead of always missing.
+// GTX16_TRIANGLE=1: trace against the test scene instead of always missing.
 bool triangle_mode() {
     const char *on = std::getenv("GTX16_TRIANGLE");
     return on && *on == '1';
@@ -336,7 +336,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             else changed.pNext = s->pNext;
             break;
         }
-        logf("ray query: faked (%s)", triangle_mode() ? "one test triangle" : "every ray misses");
+        logf("ray query: faked (%s)", triangle_mode() ? "test scene with BVH" : "every ray misses");
     }
 
     VkResult result = create(gpu, &changed, alloc, out);
@@ -459,7 +459,7 @@ VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevi
 
 // The test program calls this to prove the layer is active.
 VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Stage() { return 4; }
-// Only found by the test program when rays really are traced against the test triangle.
+// Only found by the test program when rays really are traced against the test scene.
 VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Triangle() { return 1; }
 
 #define HOOK(name, fn) \
