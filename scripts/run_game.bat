@@ -1,0 +1,108 @@
+@echo off
+set "SELF=%~f0"
+set "GTX16_GAME=%~1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:SELF); iex $t.Substring($t.LastIndexOf('#PSSTART'))"
+pause
+exit /b
+#PSSTART
+# Starts one DirectX 12 game through vkd3d-proton and our layer, then puts the game folder back.
+$here = Split-Path -Parent $env:SELF
+function Stop-Run($why) { Write-Host "STOPPED: $why"; exit 1 }
+$dlls = 'd3d12.dll', 'd3d12core.dll'
+foreach ($n in $dlls) {
+    if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $here 'dx12') $n))) { Stop-Run "dx12\$n is missing. Run this from the 'out' folder." }
+}
+
+$game = $env:GTX16_GAME
+if (-not $game) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $dialog = New-Object System.Windows.Forms.OpenFileDialog
+    $dialog.Title = 'Pick the game .exe'
+    $dialog.Filter = 'Programs (*.exe)|*.exe'
+    if ($dialog.ShowDialog() -ne 'OK') { Stop-Run 'no game picked' }
+    $game = $dialog.FileName
+}
+if (-not (Test-Path -LiteralPath $game -PathType Leaf)) { Stop-Run "file not found: $game" }
+$game = (Get-Item -LiteralPath $game).FullName
+$dir = Split-Path -Parent $game
+
+# Never start a game that has anti-cheat. Unreal games keep the .exe 3 folders deep.
+$top = $dir
+if ((Split-Path -Leaf (Split-Path -Parent $dir)) -eq 'Binaries') {
+    $top = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $dir))
+}
+$bad = Get-ChildItem -LiteralPath $top -Recurse -Depth 4 -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match 'EasyAntiCheat|BattlEye|^BEService|start_protected_game' } | Select-Object -First 1
+if ($bad) { Stop-Run "this game has anti-cheat ($($bad.Name)). It will not be started." }
+
+# Undo our files in the game folder. Also repairs a run that was closed too early.
+function Restore-Game {
+    foreach ($n in $dlls) {
+        $file = Join-Path $dir $n
+        $backup = "$file.gtx16_backup"
+        $added = "$file.gtx16_added"
+        if (Test-Path -LiteralPath $added) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $file)) { Remove-Item -LiteralPath $added -Force }
+        }
+        if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $file -Force }
+    }
+}
+
+$logs = Join-Path $here 'logs'
+New-Item -ItemType Directory -Force $logs | Out-Null
+Get-ChildItem -LiteralPath $logs -File | Remove-Item -Force
+$zip = Join-Path $here 'logs.zip'
+Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+
+$options = Read-Host 'Extra start options, for example -dx12 (or just press Enter)'
+
+$env:VK_ADD_LAYER_PATH = $here
+$env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
+$env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
+$env:GTX16_TRIANGLE = '1'
+$env:GTX16_GPU_BUILD = '1'
+$env:VKD3D_DEBUG = 'info'
+$env:VKD3D_LOG_FILE = Join-Path $logs 'vkd3d.log'
+
+# With admin rights Vulkan ignores VK_ADD_LAYER_PATH, so list the layer in the registry for now.
+$key = 'HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers'
+$json = Join-Path $here 'gtx16_layer.json'
+$admin = $false
+try { $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators') } catch {}
+
+try {
+    Restore-Game
+    foreach ($n in $dlls) {
+        $file = Join-Path $dir $n
+        if (Test-Path -LiteralPath $file) { Move-Item -LiteralPath $file -Destination "$file.gtx16_backup" -ErrorAction Stop }
+        else { Set-Content -LiteralPath "$file.gtx16_added" -Value 'added by run_game.bat' -ErrorAction Stop }
+        Copy-Item -LiteralPath (Join-Path (Join-Path $here 'dx12') $n) -Destination $file -ErrorAction Stop
+    }
+    if ($admin) { reg add $key /v $json /t REG_DWORD /d 0 /f | Out-Null }
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $game
+    $start.WorkingDirectory = $dir
+    $start.Arguments = $options
+    $start.UseShellExecute = $false
+    [Diagnostics.Process]::Start($start) | Out-Null
+    Read-Host 'The game is starting. CLOSE THE GAME FIRST, then press Enter here' | Out-Null
+} catch {
+    Write-Host "PROBLEM: $_"
+    Write-Host 'If it is about rights: right-click run_game.bat and choose "Run as administrator".'
+} finally {
+    if ($admin) { reg delete $key /v $json /f | Out-Null }
+    try { Restore-Game } catch { Write-Host "Could not put the game files back. Close the game and run this again. $_" }
+}
+
+$log = $env:GTX16_LOG
+if (Test-Path -LiteralPath $log) {
+    Select-String -LiteralPath $log -Pattern 'GPU:', 'faked', 'rewritten', 'not read', 'not built', 'not kept', 'scene' |
+        Select-Object -Last 25 | ForEach-Object { $_.Line }
+} else {
+    Write-Host 'The layer was NOT loaded.'
+}
+"game: $(Split-Path -Leaf $game)`r`noptions: $options" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
+Compress-Archive -Path (Join-Path $logs '*') -DestinationPath $zip -Force
+Write-Host "Logs are in: $zip"
+exit 0
