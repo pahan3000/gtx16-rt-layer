@@ -32,12 +32,14 @@ for line in text.splitlines():
 
 entry = next(w[2] for name, w, _, _ in ins if name == "OpEntryPoint")
 ext = next(w[1] for name, w, _, _ in ins if name == "OpExtInstImport")
-globals_, body, state = [], [], None
+globals_, body, notes, state = [], [], [], None
 for name, w, mask, _ in ins:
     if name == "OpFunction":
         state = "main" if w[2] == entry else "lib"
         if state == "lib":
             function, function_type = w[2], w[4]
+    if name in ("OpDecorate", "OpMemberDecorate"):
+        notes.append((w, mask))
     if state is None and name.startswith(("OpType", "OpConstant")):
         globals_.append((w, mask))
     if state == "lib":
@@ -47,6 +49,10 @@ for name, w, mask, _ in ins:
 
 # Parameter types of the function, so the caller can make matching variables.
 params = next(w[3:] for w, _ in globals_ if w[0] & 0xffff == 33 and w[1] == function_type)
+
+# Only the notes about our types are needed.
+type_ids = {w[1] for w, _ in globals_ if w[0] & 0xffff in (29, 30, 32)}
+notes = [(w, mask) for w, mask in notes if w[1] in type_ids]
 
 def table(label, rows):
     out = "static const uint32_t %s[] = {\n" % label
@@ -62,4 +68,4 @@ with open(os.path.join(root, "src/trace_lib.h"), "w", newline="\n") as f:
     f.write("static const uint32_t kLibExt = %d;\n" % ext)
     f.write("static const uint32_t kLibFunction = %d;\n" % function)
     f.write("static const uint32_t kLibParams[4] = {%s};\n\n" % ", ".join(map(str, params)))
-    f.write(table("kLibGlobals", globals_) + "\n" + table("kLibBody", body))
+    f.write(table("kLibNotes", notes) + "\n" + table("kLibGlobals", globals_) + "\n" + table("kLibBody", body))

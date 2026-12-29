@@ -2,6 +2,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
+#include "capture.h"
 #include "rayquery.h"
 
 #include <cstdarg>
@@ -39,6 +40,7 @@ struct InstanceData {
     PFN_vkDestroyInstance destroy;
     PFN_vkEnumerateDeviceExtensionProperties enum_ext;
     PFN_vkGetPhysicalDeviceProperties props;
+    PFN_vkGetPhysicalDeviceMemoryProperties memory;
     PFN_vkGetPhysicalDeviceFeatures2 features2;
 };
 
@@ -50,6 +52,8 @@ struct DeviceData {
     PFN_vkCreateGraphicsPipelines create_graphics;
     PFN_vkCreateRayTracingPipelinesKHR create_ray_tracing;
     bool fake = false;  // this device was given our fake ray query
+    Capture *capture = nullptr;  // reads the program's triangles
+    uint64_t scene = 0;          // address of their BVH; 0: every ray misses
     unsigned shaders = 0;
     unsigned ray_query_shaders = 0;
 };
@@ -105,7 +109,7 @@ DeviceData device_of(VkDevice device) {
     return g_devices[key(device)];
 }
 
-// GTX16_TRIANGLE=1: trace against the test scene instead of always missing.
+// GTX16_TRIANGLE=1: trace against the program's triangles instead of always missing.
 bool triangle_mode() {
     const char *on = std::getenv("GTX16_TRIANGLE");
     return on && *on == '1';
@@ -128,12 +132,12 @@ struct InlineShaders {
     std::vector<Saved> saved;
     std::vector<std::vector<uint32_t>> code;
 
-    void patch(VkDevice device, const VkPipelineShaderStageCreateInfo &stage) {
+    void patch(VkDevice device, uint64_t scene, const VkPipelineShaderStageCreateInfo &stage) {
         for (auto *s = (const VkBaseInStructure *)stage.pNext; s; s = s->pNext) {
             if (s->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) continue;
             auto *info = (VkShaderModuleCreateInfo *)s;
             std::vector<uint32_t> changed;
-            if (!remove_ray_query(info->pCode, info->codeSize, changed, triangle_mode())) continue;
+            if (!remove_ray_query(info->pCode, info->codeSize, changed, scene)) continue;
             saved.push_back({info, info->pCode, info->codeSize});
             code.push_back(std::move(changed));
             info->pCode = code.back().data();  // moving the outer vector keeps this address
@@ -155,7 +159,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     const DeviceData data = device_of(device);
     InlineShaders shaders;
     if (data.fake)
-        for (uint32_t i = 0; i < count; i++) shaders.patch(device, infos[i].stage);
+        for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.scene, infos[i].stage);
     return data.create_compute(device, cache, count, infos, alloc, out);
 }
 
@@ -167,7 +171,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(
     if (data.fake)
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; infos[i].pStages && j < infos[i].stageCount; j++)
-                shaders.patch(device, infos[i].pStages[j]);
+                shaders.patch(device, data.scene, infos[i].pStages[j]);
     return data.create_graphics(device, cache, count, infos, alloc, out);
 }
 
@@ -181,7 +185,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRayTracingPipelinesKHR(
     if (data.fake && !deferred)
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; j < infos[i].stageCount; j++)
-                shaders.patch(device, infos[i].pStages[j]);
+                shaders.patch(device, data.scene, infos[i].pStages[j]);
     return data.create_ray_tracing(device, deferred, cache, count, infos, alloc, out);
 }
 
@@ -261,6 +265,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info,
     GET(destroy, vkDestroyInstance);
     GET(enum_ext, vkEnumerateDeviceExtensionProperties);
     GET(props, vkGetPhysicalDeviceProperties);
+    GET(memory, vkGetPhysicalDeviceMemoryProperties);
     GET(features2, vkGetPhysicalDeviceFeatures2);
 #undef GET
     if (!data.features2)
@@ -336,10 +341,32 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             else changed.pNext = s->pNext;
             break;
         }
-        logf("ray query: faked (%s)", triangle_mode() ? "test scene with BVH" : "every ray misses");
+        logf("ray query: faked (%s)", triangle_mode() ? "program's triangles" : "every ray misses");
+    }
+
+    // Our scene buffer is read through its address, so that feature must be on.
+    VkPhysicalDeviceBufferDeviceAddressFeatures address{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    VkBool32 *flag = nullptr, old = VK_FALSE;
+    if (fake && triangle_mode()) {
+        for (auto *s = (VkBaseOutStructure *)changed.pNext; s && !flag; s = s->pNext) {
+            if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+                flag = &((VkPhysicalDeviceVulkan12Features *)s)->bufferDeviceAddress;
+            else if (s->sType == address.sType)
+                flag = &((VkPhysicalDeviceBufferDeviceAddressFeatures *)s)->bufferDeviceAddress;
+        }
+        if (flag) {
+            old = *flag;
+            *flag = VK_TRUE;
+        } else {
+            address.bufferDeviceAddress = VK_TRUE;
+            address.pNext = (void *)changed.pNext;
+            changed.pNext = &address;
+        }
     }
 
     VkResult result = create(gpu, &changed, alloc, out);
+    if (flag) *flag = old;
     if (before) before->pNext = removed;  // give the program its list back
     logf("vkCreateDevice result: %d", (int)result);
     if (result != VK_SUCCESS) return result;
@@ -353,6 +380,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     data.create_ray_tracing =
         (PFN_vkCreateRayTracingPipelinesKHR)gdpa(*out, "vkCreateRayTracingPipelinesKHR");
     data.fake = fake;
+    if (fake && triangle_mode() && inst.memory) {
+        VkPhysicalDeviceMemoryProperties memory;
+        inst.memory(gpu, &memory);
+        data.capture = capture_create(*out, gdpa, memory, logf);
+        data.scene = capture_address(data.capture);
+        if (!data.scene) logf("could not make the scene buffer: every ray misses");
+    }
     std::lock_guard<std::mutex> guard(g_lock);
     g_devices[key(*out)] = data;
     return result;
@@ -368,6 +402,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     }
     logf("device destroyed (shader modules: %u, ray query shaders rewritten: %u)", data.shaders,
          data.ray_query_shaders);
+    capture_destroy(data.capture);
     data.destroy(device, alloc);
 }
 
@@ -379,18 +414,20 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
     PFN_vkCreateShaderModule next;
     unsigned number;
     bool fake;
+    uint64_t scene;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         DeviceData &data = g_devices[key(device)];
         next = data.create_shader;
         number = ++data.shaders;
         fake = data.fake;
+        scene = data.scene;
     }
     if (ray || number == 1)
         logf("shader module #%u: %u bytes, ray query: %s", number, (unsigned)info->codeSize,
              ray ? "YES" : "no");
     std::vector<uint32_t> changed;
-    if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, triangle_mode()))
+    if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, scene))
         return next(device, info, alloc, out);
     count_rewrite(device);
     VkShaderModuleCreateInfo copy = *info;
@@ -467,10 +504,15 @@ VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Triangle() { return 1; }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char *wanted) {
     PFN_vkGetDeviceProcAddr next;
+    bool capturing;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         next = g_devices[key(device)].gdpa;
+        capturing = g_devices[key(device)].capture != nullptr;
     }
+    if (capturing)
+        if (PFN_vkVoidFunction hook = capture_hook(wanted))
+            return next(device, wanted) ? hook : nullptr;
     HOOK("vkGetDeviceProcAddr", GetDeviceProcAddr);
     HOOK("vkDestroyDevice", DestroyDevice);
     HOOK("vkCreateShaderModule", CreateShaderModule);

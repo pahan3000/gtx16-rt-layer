@@ -1,0 +1,437 @@
+#include "capture.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+// Watched functions.
+#define CALLS(X)                                                                              \
+    X(AllocateMemory) X(FreeMemory) X(MapMemory) X(UnmapMemory) X(CreateBuffer)               \
+    X(DestroyBuffer) X(BindBufferMemory) X(BindBufferMemory2)                            \
+    X(GetBufferDeviceAddress) X(BeginCommandBuffer) X(QueueSubmit) X(QueueSubmit2)            \
+    X(CmdBuildAccelerationStructuresKHR) X(MapMemory2KHR) X(UnmapMemory2KHR)
+
+namespace {
+
+const uint32_t kMaxTriangles = 65536, kLeaf = 4;
+// Header, at most two nodes per triangle (2 vec4 each), three corners per triangle.
+const VkDeviceSize kSceneBytes = (1 + kMaxTriangles * 7) * 16;
+
+struct Buffer {
+    VkDeviceSize size = 0, offset = 0;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceAddress address = 0;
+};
+struct Memory {
+    uint32_t type = 0;
+    char *mapped = nullptr;  // pointer to byte 0, if the program has it mapped
+    VkDeviceSize from = 0, to = 0;
+};
+struct Geometry {
+    VkAccelerationStructureGeometryTrianglesDataKHR data;
+    VkAccelerationStructureBuildRangeInfoKHR range;
+};
+using Build = std::vector<Geometry>;
+struct Triangle {
+    float p[3][3];
+};
+
+}  // namespace
+
+struct Capture {
+    VkDevice device;
+    LogFn log;
+    VkPhysicalDeviceMemoryProperties types;
+#define FIELD(n) PFN_vk##n n = nullptr;
+    CALLS(FIELD)
+    FIELD(GetBufferMemoryRequirements)
+#undef FIELD
+    std::mutex lock;
+    std::unordered_map<VkBuffer, Buffer> buffers;
+    std::unordered_map<VkDeviceMemory, Memory> memories;
+    std::unordered_map<VkCommandBuffer, std::vector<Build>> builds;
+    VkBuffer scene_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory scene_memory = VK_NULL_HANDLE;
+    float *scene = nullptr;
+    uint64_t address = 0;
+};
+
+namespace {
+
+std::mutex g_lock;
+std::unordered_map<void *, Capture *> g_captures;
+
+// A device and its queues and command buffers share the same first pointer.
+template <typename T> void *key(T handle) { return *reinterpret_cast<void **>(handle); }
+template <typename T> Capture &of(T handle) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return *g_captures[key(handle)];
+}
+
+// Copies bytes from the program's buffer at a GPU address. False if the CPU cannot see them.
+bool read(Capture &c, VkDeviceAddress from, VkDeviceSize bytes, std::vector<char> &out) {
+    for (const auto &entry : c.buffers) {
+        const Buffer &b = entry.second;
+        if (!b.address || from < b.address || from + bytes > b.address + b.size) continue;
+        auto found = c.memories.find(b.memory);
+        if (found == c.memories.end()) continue;
+        const Memory &m = found->second;
+        const VkDeviceSize at = b.offset + (from - b.address);
+        out.resize(bytes);
+        if (m.mapped) {
+            if (at < m.from || at + bytes > m.to) return false;
+            std::memcpy(out.data(), m.mapped + at, bytes);
+            return true;
+        }
+        if (!(c.types.memoryTypes[m.type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            return false;
+        void *p = nullptr;
+        if (c.MapMemory(c.device, b.memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return false;
+        std::memcpy(out.data(), (const char *)p + at, bytes);
+        c.UnmapMemory(c.device, b.memory);
+        return true;
+    }
+    return false;
+}
+
+// Returns null when fine, else why the triangles cannot be read.
+const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle> &out) {
+    for (const Geometry &g : build) {
+        const auto &d = g.data;
+        const uint32_t count = g.range.primitiveCount;
+        if (!count) continue;
+        if (d.vertexFormat != VK_FORMAT_R32G32B32_SFLOAT &&
+            d.vertexFormat != VK_FORMAT_R32G32B32A32_SFLOAT)
+            return "this vertex format is not supported yet";
+        if (d.transformData.deviceAddress) return "geometry transforms are not supported yet";
+        if (count > kMaxTriangles - out.size()) return "too many triangles";
+        std::vector<uint32_t> index(count * 3);
+        std::vector<char> raw;
+        if (d.indexType == VK_INDEX_TYPE_NONE_KHR) {
+            for (uint32_t i = 0; i < count * 3; i++) index[i] = g.range.firstVertex + i;
+        } else {
+            const uint32_t size = d.indexType == VK_INDEX_TYPE_UINT32 ? 4
+                                  : d.indexType == VK_INDEX_TYPE_UINT16 ? 2 : 0;
+            if (!size) return "this index type is not supported yet";
+            if (!read(c, d.indexData.deviceAddress + g.range.primitiveOffset, count * 3 * size, raw))
+                return "the CPU cannot read the index data";
+            for (uint32_t i = 0; i < count * 3; i++) {
+                uint32_t value = 0;
+                std::memcpy(&value, raw.data() + i * size, size);
+                index[i] = g.range.firstVertex + value;
+            }
+        }
+        const uint32_t low = *std::min_element(index.begin(), index.end());
+        const uint32_t high = *std::max_element(index.begin(), index.end());
+        const VkDeviceSize skip = d.indexType == VK_INDEX_TYPE_NONE_KHR ? g.range.primitiveOffset : 0;
+        if (!read(c, d.vertexData.deviceAddress + skip + low * d.vertexStride,
+                  (high - low) * d.vertexStride + 12, raw))
+            return "the CPU cannot read the vertex data";
+        for (uint32_t i = 0; i < count; i++) {
+            Triangle t;
+            for (int k = 0; k < 3; k++)
+                std::memcpy(t.p[k], raw.data() + (index[i * 3 + k] - low) * d.vertexStride, 12);
+            bool real = true;  // Vulkan uses NaN to switch a triangle off
+            for (const auto &p : t.p)
+                for (float x : p) real &= std::isfinite(x);
+            if (real) out.push_back(t);
+        }
+    }
+    return nullptr;
+}
+
+// Writes the node for triangles [first, last) and its children. Layout: see trace.comp.
+uint32_t build_node(std::vector<Triangle> &tris, uint32_t first, uint32_t last, float *nodes,
+                    uint32_t &used) {
+    const uint32_t me = used++;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (uint32_t i = first; i < last; i++)
+        for (int p = 0; p < 3; p++)
+            for (int k = 0; k < 3; k++) {
+                lo[k] = std::min(lo[k], tris[i].p[p][k]);
+                hi[k] = std::max(hi[k], tris[i].p[p][k]);
+            }
+    float a = (float)first, b = (float)(last - first);  // leaf: first triangle, how many
+    if (last - first > kLeaf) {
+        int axis = 0;
+        for (int k = 1; k < 3; k++)
+            if (hi[k] - lo[k] > hi[axis] - lo[axis]) axis = k;
+        const uint32_t half = first + (last - first) / 2;
+        std::nth_element(tris.begin() + first, tris.begin() + half, tris.begin() + last,
+                         [axis](const Triangle &x, const Triangle &y) {
+                             return x.p[0][axis] + x.p[1][axis] + x.p[2][axis] <
+                                    y.p[0][axis] + y.p[1][axis] + y.p[2][axis];
+                         });
+        build_node(tris, first, half, nodes, used);  // the left child is always me + 1
+        a = (float)build_node(tris, half, last, nodes, used);
+        b = 0;
+    }
+    float *n = nodes + me * 8;
+    for (int k = 0; k < 3; k++) {  // a little larger, so flat boxes still count
+        const float extra = 1e-4f * std::max(1.0f, std::max(-lo[k], hi[k]));
+        n[k] = lo[k] - extra;
+        n[4 + k] = hi[k] + extra;
+    }
+    n[3] = a;
+    n[7] = b;
+    return me;
+}
+
+void update_scene(Capture &c, const Build &build) {
+    if (!c.address) return;  // there is no scene buffer
+    std::vector<Triangle> tris;
+    if (const char *why = read_triangles(c, build, tris)) {
+        c.log("scene not updated: %s", why);
+        return;
+    }
+    if (tris.empty()) return;
+    uint32_t used = 0;
+    build_node(tris, 0, (uint32_t)tris.size(), c.scene + 4, used);
+    float *corner = c.scene + 4 + used * 8;
+    for (const Triangle &t : tris)
+        for (int p = 0; p < 3; p++, corner += 4) std::memcpy(corner, t.p[p], 12);
+    c.scene[0] = (float)used;
+    c.log("scene: %u triangles read from the program", (unsigned)tris.size());
+}
+
+void submitted(Capture &c, VkCommandBuffer cmd) {
+    auto found = c.builds.find(cmd);
+    if (found == c.builds.end()) return;
+    for (const Build &build : found->second) update_scene(c, build);
+}
+
+#define HOOK(ret, name) VKAPI_ATTR ret VKAPI_CALL name
+
+HOOK(VkResult, AllocateMemory)(VkDevice device, const VkMemoryAllocateInfo *info,
+                               const VkAllocationCallbacks *alloc, VkDeviceMemory *out) {
+    Capture &c = of(device);
+    const VkResult r = c.AllocateMemory(device, info, alloc, out);
+    if (r == VK_SUCCESS) {
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.memories[*out] = Memory{info->memoryTypeIndex};
+    }
+    return r;
+}
+HOOK(void, FreeMemory)(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *alloc) {
+    Capture &c = of(device);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.memories.erase(memory);
+    }
+    c.FreeMemory(device, memory, alloc);
+}
+void mapped(Capture &c, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, void *p) {
+    std::lock_guard<std::mutex> guard(c.lock);
+    Memory &m = c.memories[memory];
+    m.mapped = (char *)p - offset;
+    m.from = offset;
+    m.to = size == VK_WHOLE_SIZE ? VK_WHOLE_SIZE : offset + size;
+}
+void unmapped(Capture &c, VkDeviceMemory memory) {
+    std::lock_guard<std::mutex> guard(c.lock);
+    c.memories[memory].mapped = nullptr;
+}
+HOOK(VkResult, MapMemory)(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
+                          VkDeviceSize size, VkMemoryMapFlags flags, void **out) {
+    Capture &c = of(device);
+    const VkResult r = c.MapMemory(device, memory, offset, size, flags, out);
+    if (r == VK_SUCCESS) mapped(c, memory, offset, size, *out);
+    return r;
+}
+HOOK(void, UnmapMemory)(VkDevice device, VkDeviceMemory memory) {
+    Capture &c = of(device);
+    unmapped(c, memory);
+    c.UnmapMemory(device, memory);
+}
+HOOK(VkResult, MapMemory2KHR)(VkDevice device, const VkMemoryMapInfoKHR *info, void **out) {
+    Capture &c = of(device);
+    const VkResult r = c.MapMemory2KHR(device, info, out);
+    if (r == VK_SUCCESS) mapped(c, info->memory, info->offset, info->size, *out);
+    return r;
+}
+HOOK(VkResult, UnmapMemory2KHR)(VkDevice device, const VkMemoryUnmapInfoKHR *info) {
+    Capture &c = of(device);
+    unmapped(c, info->memory);
+    return c.UnmapMemory2KHR(device, info);
+}
+HOOK(VkResult, CreateBuffer)(VkDevice device, const VkBufferCreateInfo *info,
+                             const VkAllocationCallbacks *alloc, VkBuffer *out) {
+    Capture &c = of(device);
+    const VkResult r = c.CreateBuffer(device, info, alloc, out);
+    if (r == VK_SUCCESS) {
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.buffers[*out] = Buffer{info->size};
+    }
+    return r;
+}
+HOOK(void, DestroyBuffer)(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *alloc) {
+    Capture &c = of(device);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.buffers.erase(buffer);
+    }
+    c.DestroyBuffer(device, buffer, alloc);
+}
+void bound(Capture &c, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
+    std::lock_guard<std::mutex> guard(c.lock);
+    c.buffers[buffer].memory = memory;
+    c.buffers[buffer].offset = offset;
+}
+HOOK(VkResult, BindBufferMemory)(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+                                 VkDeviceSize offset) {
+    Capture &c = of(device);
+    bound(c, buffer, memory, offset);
+    return c.BindBufferMemory(device, buffer, memory, offset);
+}
+HOOK(VkResult, BindBufferMemory2)(VkDevice device, uint32_t count,
+                                  const VkBindBufferMemoryInfo *infos) {
+    Capture &c = of(device);
+    for (uint32_t i = 0; i < count; i++)
+        bound(c, infos[i].buffer, infos[i].memory, infos[i].memoryOffset);
+    return c.BindBufferMemory2(device, count, infos);
+}
+HOOK(VkDeviceAddress, GetBufferDeviceAddress)(VkDevice device,
+                                              const VkBufferDeviceAddressInfo *info) {
+    Capture &c = of(device);
+    const VkDeviceAddress address = c.GetBufferDeviceAddress(device, info);
+    std::lock_guard<std::mutex> guard(c.lock);
+    c.buffers[info->buffer].address = address;
+    return address;
+}
+HOOK(VkResult, BeginCommandBuffer)(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
+    Capture &c = of(cmd);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.builds.erase(cmd);
+    }
+    return c.BeginCommandBuffer(cmd, info);
+}
+HOOK(void, CmdBuildAccelerationStructuresKHR)(
+    VkCommandBuffer cmd, uint32_t count, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
+    const VkAccelerationStructureBuildRangeInfoKHR *const *ranges) {
+    Capture &c = of(cmd);
+    for (uint32_t i = 0; i < count; i++) {
+        if (infos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) continue;
+        Build build;
+        for (uint32_t j = 0; j < infos[i].geometryCount; j++) {
+            const auto &g = infos[i].pGeometries ? infos[i].pGeometries[j] : *infos[i].ppGeometries[j];
+            if (g.geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+                build.push_back({g.geometry.triangles, ranges[i][j]});
+        }
+        if (build.empty()) continue;
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.builds[cmd].push_back(std::move(build));
+    }
+    c.CmdBuildAccelerationStructuresKHR(cmd, count, infos, ranges);
+}
+// The triangles are read just before the GPU gets the work, when the program has written them.
+HOOK(VkResult, QueueSubmit)(VkQueue queue, uint32_t count, const VkSubmitInfo *submits,
+                            VkFence fence) {
+    Capture &c = of(queue);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t j = 0; j < submits[i].commandBufferCount; j++)
+                submitted(c, submits[i].pCommandBuffers[j]);
+    }
+    return c.QueueSubmit(queue, count, submits, fence);
+}
+HOOK(VkResult, QueueSubmit2)(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
+                             VkFence fence) {
+    Capture &c = of(queue);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t j = 0; j < submits[i].commandBufferInfoCount; j++)
+                submitted(c, submits[i].pCommandBufferInfos[j].commandBuffer);
+    }
+    return c.QueueSubmit2(queue, count, submits, fence);
+}
+
+}  // namespace
+
+PFN_vkVoidFunction capture_hook(const char *name) {
+#define MATCH(n, fn) \
+    if (!std::strcmp(name, "vk" n)) return (PFN_vkVoidFunction)fn;
+#define SAME(n) MATCH(#n, n)
+    CALLS(SAME)
+    MATCH("BindBufferMemory2KHR", BindBufferMemory2)
+    MATCH("GetBufferDeviceAddressKHR", GetBufferDeviceAddress)
+    MATCH("QueueSubmit2KHR", QueueSubmit2)
+    MATCH("MapMemory2", MapMemory2KHR)
+    MATCH("UnmapMemory2", UnmapMemory2KHR)
+    return nullptr;
+}
+
+Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
+                        const VkPhysicalDeviceMemoryProperties &memory, LogFn log) {
+    auto *c = new Capture;
+    c->device = device;
+    c->log = log;
+    c->types = memory;
+#define LOAD(n) c->n = (PFN_vk##n)gdpa(device, "vk" #n);
+    CALLS(LOAD)
+    LOAD(GetBufferMemoryRequirements)
+#undef LOAD
+    if (!c->MapMemory2KHR) c->MapMemory2KHR = (PFN_vkMapMemory2KHR)gdpa(device, "vkMapMemory2");
+    if (!c->UnmapMemory2KHR)
+        c->UnmapMemory2KHR = (PFN_vkUnmapMemory2KHR)gdpa(device, "vkUnmapMemory2");
+    if (!c->BindBufferMemory2)
+        c->BindBufferMemory2 = (PFN_vkBindBufferMemory2)gdpa(device, "vkBindBufferMemory2KHR");
+    if (!c->GetBufferDeviceAddress)
+        c->GetBufferDeviceAddress =
+            (PFN_vkGetBufferDeviceAddress)gdpa(device, "vkGetBufferDeviceAddressKHR");
+    if (!c->QueueSubmit2) c->QueueSubmit2 = (PFN_vkQueueSubmit2)gdpa(device, "vkQueueSubmit2KHR");
+
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = kSceneBytes;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bool ok = c->GetBufferDeviceAddress &&
+              c->CreateBuffer(device, &info, nullptr, &c->scene_buffer) == VK_SUCCESS;
+    if (ok) {
+        VkMemoryRequirements need;
+        c->GetBufferMemoryRequirements(device, c->scene_buffer, &need);
+        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+        allocate.allocationSize = need.size;
+        const VkMemoryPropertyFlags wanted =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        uint32_t &type = allocate.memoryTypeIndex;
+        while (type < memory.memoryTypeCount &&
+               !((need.memoryTypeBits >> type & 1) &&
+                 (memory.memoryTypes[type].propertyFlags & wanted) == wanted))
+            type++;
+        void *p = nullptr;
+        ok = c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS &&
+             c->BindBufferMemory(device, c->scene_buffer, c->scene_memory, 0) == VK_SUCCESS &&
+             c->MapMemory(device, c->scene_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS;
+        if (ok) {
+            c->scene = (float *)p;
+            c->scene[0] = 0;  // no triangles yet: every ray misses
+            VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            where.buffer = c->scene_buffer;
+            c->address = c->GetBufferDeviceAddress(device, &where);
+        }
+    }
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_captures[key(device)] = c;
+    if (!ok) c->address = 0;  // the caller checks this
+    return c;
+}
+
+void capture_destroy(Capture *c) {
+    if (!c) return;
+    if (c->scene_buffer) c->DestroyBuffer(c->device, c->scene_buffer, nullptr);
+    if (c->scene_memory) c->FreeMemory(c->device, c->scene_memory, nullptr);
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        g_captures.erase(key(c->device));
+    }
+    delete c;
+}
+
+uint64_t capture_address(const Capture *c) { return c->address; }

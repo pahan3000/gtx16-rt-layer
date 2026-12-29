@@ -6,7 +6,7 @@ set "VK_ADD_LAYER_PATH=%~dp0."
 set "VK_INSTANCE_LAYERS=VK_LAYER_GTX16_rt"
 set "GTX16_LOG=%~dp0logs\gtx16_layer.log"
 del logs\gtx16_layer.log 2>nul
-rem Trace the rays of this test against a test scene with a BVH (stage 4).
+rem Trace the rays of this test against the triangles the test program builds (stage 4).
 set "GTX16_TRIANGLE=1"
 rem With admin rights Vulkan ignores VK_ADD_LAYER_PATH. Then list the layer in
 rem the registry while the test runs. Only programs that ask for it use it.

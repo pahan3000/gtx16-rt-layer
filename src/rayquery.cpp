@@ -55,12 +55,14 @@ void emit_text(Words &to, uint32_t op, const uint32_t *id, const char *text) {
 }  // namespace
 
 bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
-                      bool triangle) {
+                      uint64_t scene) {
+    const bool triangle = scene != 0;
     const size_t words = bytes / 4;
     if (!code || words < 5 || code[0] != 0x07230203u) return false;
 
     // First pass: is it needed, and what is already there?
     bool uses = false, has_tracing_cap = false, has_tracing_ext = false;
+    bool has_address_cap = false, has_address_ext = false;
     uint32_t ext_id = 0;
     std::map<Words, uint32_t> types;                  // unique types: {op, operands} -> id
     std::unordered_map<uint32_t, uint32_t> numbers;   // constant id -> value
@@ -73,8 +75,10 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         if (op == OpCapability && count == 2) {
             uses |= w[1] == CapRayQuery;
             has_tracing_cap |= w[1] == CapRayTracing;
+            has_address_cap |= w[1] == 5347 /* PhysicalStorageBufferAddresses */;
         } else if (op == OpExtension) {
             has_tracing_ext |= text_of(w + 1, count - 1) == "SPV_KHR_ray_tracing";
+            has_address_ext |= text_of(w + 1, count - 1) == "SPV_KHR_physical_storage_buffer";
         } else if (op == OpExtInstImport && count > 2) {
             if (text_of(w + 2, count - 2) == "GLSL.std.450") ext_id = w[1];
         } else if (is_unique_type(op) && count >= 2) {
@@ -97,7 +101,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     uint32_t bound = code[3];
 
     // Add our tracing code (src/trace.comp), with its ids moved out of the way.
-    Words lib_types, lib_globals, lib_body;
+    Words lib_notes, lib_types, lib_globals, lib_body;
     std::unordered_map<uint32_t, uint32_t> moved;  // id in the library -> id here
     uint32_t lib_base = 0, float_type = 0, vec2_type = 0, vec4_type = 0;
     const bool new_ext = triangle && !ext_id;
@@ -128,11 +132,17 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                     Words &to = op == OpTypeFunction ? lib_globals : lib_types;
                     to.insert(to.end(), w.begin(), w.end());
                 } else {
+                    // The placeholder numbers in trace.comp become the address of the scene.
+                    if (op == OpConstant && count == 4 && w[3] == 0x11111111u) w[3] = uint32_t(scene);
+                    else if (op == OpConstant && count == 4 && w[3] == 0x22222222u)
+                        w[3] = uint32_t(scene >> 32);
                     Words &to = globals ? lib_globals : lib_body;
                     to.insert(to.end(), w.begin(), w.end());
                 }
             }
         };
+        copy_lib(kLibNotes, sizeof(kLibNotes) / 4, false);
+        lib_notes.swap(lib_body);
         copy_lib(kLibGlobals, sizeof(kLibGlobals) / 4, true);
         copy_lib(kLibBody, sizeof(kLibBody) / 4, false);
         auto type_of = [&](Words key) {
@@ -159,13 +169,19 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
 
     // Acceleration structures stay declared, so the shader needs this capability instead.
     if (!has_tracing_cap) emit(head, OpCapability, {CapRayTracing});
+    if (triangle && !has_address_cap) emit(head, OpCapability, {5347});
+    bool address_ext_added = false;
 
     for (size_t i = 5; i < words;) {
         const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
         const uint32_t *w = code + i;
         i += count;
 
-        // The new extension goes right after the last capability.
+        // New extensions go right after the last capability.
+        if (triangle && op != OpCapability && !has_address_ext && !address_ext_added) {
+            emit_text(head, OpExtension, nullptr, "SPV_KHR_physical_storage_buffer");
+            address_ext_added = true;
+        }
         if (op != OpCapability && !has_tracing_ext && !extension_added) {
             emit_text(head, OpExtension, nullptr, "SPV_KHR_ray_tracing");
             extension_added = true;
@@ -188,6 +204,8 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             // dropped
         } else if (op == OpExtension && text_of(w + 1, count - 1) == "SPV_KHR_ray_query") {
             // dropped
+        } else if (triangle && op == 14 /* OpMemoryModel */ && count == 3) {
+            emit(to, op, {5348 /* PhysicalStorageBuffer64 */, w[2]});
         } else if (op >= OpTypeVoid && op <= OpTypeVector) {
             hoisted.insert(hoisted.end(), w, w + count);  // declared first, so our code can use them
         } else if (op == OpTypeRayQuery && count == 2) {
@@ -261,6 +279,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         if (((head[i] & 0xffff) == OpDecorate || (head[i] & 0xffff) == 5 /* OpName */) && dropped.count(head[i + 1])) continue;
         notes.insert(notes.end(), head.begin() + i, head.begin() + i + (head[i] >> 16));
     }
+    notes.insert(notes.end(), lib_notes.begin(), lib_notes.end());
     notes[3] = bound;
     for (const Words *part : {&hoisted, &lib_types, &lib_globals, &rest, &constants, &body, &lib_body})
         notes.insert(notes.end(), part->begin(), part->end());
