@@ -482,10 +482,17 @@ int main() {
                      vkGetDeviceProcAddr))
             return 1;
         const char *bench = std::getenv("GTX16_BENCH");
-        if (bench && *bench == '1' && vkGetDeviceProcAddr(device, "vkGtx16Triangle") &&
-            run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex, gipa,
-                      vkGetDeviceProcAddr))
-            return 1;
+        const char *unsorted = std::getenv("GTX16_NO_SORT");
+        if (bench && *bench == '1' && vkGetDeviceProcAddr(device, "vkGtx16Triangle")) {
+            // 60000 triangles, then about a million. Without sorting, rays through a million
+            // take so long that Windows would reset the graphics card, so that one is left out.
+            const uint32_t sizes[2][2] = {{50, 100}, {296, 295}};
+            const int count = unsorted && *unsorted == '1' ? 1 : 2;
+            for (int i = 0; i < count; i++)
+                if (run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex, gipa,
+                              vkGetDeviceProcAddr, sizes[i][0], sizes[i][1]))
+                    return 1;
+        }
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyShaderModule(device, pci.stage.module, nullptr);
         vkDestroyPipelineLayout(device, layout, nullptr);

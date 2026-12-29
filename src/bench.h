@@ -1,5 +1,5 @@
-// Speed test, run with GTX16_BENCH=1: a wavy wall of 60000 triangles in 6 objects and 262144
-// rays. Included by test.cpp, which has make_input and fail.
+// Speed test, run with GTX16_BENCH=1: a wavy wall in 6 objects, of wide x high squares (two
+// triangles each) per object, and 262144 rays. Included by test.cpp, which has make_input and fail.
 #pragma once
 #include "bench_shader.h"
 
@@ -7,7 +7,8 @@
 
 static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
                      VkPipelineLayout layout, VkDescriptorSetLayout set_layout, uint32_t family,
-                     PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+                     PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa,
+                     uint32_t kWide, uint32_t kHigh) {
     auto memory_props = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
         instance, "vkGetPhysicalDeviceMemoryProperties");
     auto properties =
@@ -27,7 +28,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
 #define OK(call) if ((call) != VK_SUCCESS) return fail("speed test: " #call)
     const char *env = std::getenv("GTX16_GPU_BUILD");
     const bool on_gpu = env && *env == '1';
-    const uint32_t kObjects = 6, kWide = 50, kHigh = 100, kEach = kWide * kHigh * 2;
+    const uint32_t kObjects = 6, kEach = kWide * kHigh * 2;
     const uint32_t kRays = 512 * 512;
 
     VkPhysicalDeviceMemoryProperties types;

@@ -24,10 +24,10 @@
 
 namespace {
 
-const uint32_t kMaxTriangles = 262144, kLeaf = 4;
+const uint32_t kMaxTriangles = 1 << 20, kLeaf = 4;  // as in build.comp and sort.comp
 const VkDeviceSize kMaxCopy = 64 << 20;  // most bytes copied for one build
-// Header, at most two nodes per triangle (2 vec4 each), three corners per triangle.
-const VkDeviceSize kSceneBytes = (1 + kMaxTriangles * 7) * 16;
+// Header, at most one node per triangle (2 vec4 each), three corners per triangle.
+const VkDeviceSize kSceneBytes = (1 + VkDeviceSize(kMaxTriangles) * 5) * 16;
 
 struct Buffer {
     VkDeviceSize size = 0, offset = 0;
@@ -97,11 +97,11 @@ struct Kept {  // where an object's triangles are in the work buffer
     uint32_t first, count;
 };
 // The GPU build: at most this many placed objects, objects, and triangles kept of all objects.
-const uint32_t kMaxPlaced = 4096, kMaxObjects = 4096, kMaxKept = 262144;
+const uint32_t kMaxPlaced = 4096, kMaxObjects = 4096, kMaxKept = kMaxTriangles;
 // The work buffer: sizes of later steps, objects, placed objects, kept triangles.
 const VkDeviceSize kObjectsAt = 128, kPlacedAt = kObjectsAt + kMaxObjects * 16,
                    kStoreAt = kPlacedAt + kMaxPlaced * 16, kSortAt = kStoreAt + kMaxKept * 48,
-                   kWorkBytes = kSortAt + 65536 * 8;  // 65536: most triangles in the scene
+                   kWorkBytes = kSortAt + VkDeviceSize(kMaxTriangles) * 8;
 
 // GTX16_TIMES=1: what one command buffer's builds spend their time on.
 enum Part { kDriver, kKeep, kPlace, kSort, kBoxes, kParts };
@@ -132,6 +132,7 @@ struct Capture {
     bool skip_said = false;
     std::unordered_map<VkCommandBuffer, Times> times;
     float tick = 0;  // nanoseconds per timestamp
+    unsigned times_logged = 0;
     VkPipeline builder = VK_NULL_HANDLE;  // builds on the GPU; only with GTX16_GPU_BUILD=1
     VkPipeline sorter = VK_NULL_HANDLE;
     VkPipelineLayout builder_layout = VK_NULL_HANDLE;
@@ -521,22 +522,27 @@ void time_end(Capture &c, VkCommandBuffer cmd, Times *t) {
                             (uint32_t)t->pieces.size() * 2 - 1);
 }
 
-// Writes the times of the last run of each command buffer to the log.
+// Writes the times of one command buffer's last run to the log. The first 20 only.
+void log_times(Capture &c, const Times &t) {
+    const uint32_t count = (uint32_t)t.pieces.size() * 2;
+    std::vector<uint64_t> at(count);
+    if (!count || c.times_logged >= 20 ||
+        c.GetQueryPoolResults(c.device, t.pool, 0, count, count * 8, at.data(), 8,
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    double ms[kParts] = {};
+    for (uint32_t i = 0; i < count; i += 2)
+        ms[t.pieces[i / 2]] += double(at[i + 1] - at[i]) * c.tick / 1e6;
+    c.times_logged++;
+    c.log("build times for %u triangles: driver %.2f ms, copy %.2f ms, place %.2f ms, "
+          "sort %.2f ms, boxes %.2f ms",
+          t.triangles, ms[kDriver], ms[kKeep], ms[kPlace], ms[kSort], ms[kBoxes]);
+}
+
 void report_times(Capture &c) {
     for (const auto &entry : c.times) {
-        const Times &t = entry.second;
-        const uint32_t count = (uint32_t)t.pieces.size() * 2;
-        std::vector<uint64_t> at(count);
-        if (count && c.GetQueryPoolResults(c.device, t.pool, 0, count, count * 8, at.data(), 8,
-                                           VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            double ms[kParts] = {};
-            for (uint32_t i = 0; i < count; i += 2)
-                ms[t.pieces[i / 2]] += double(at[i + 1] - at[i]) * c.tick / 1e6;
-            c.log("build times for %u triangles: driver %.2f ms, copy %.2f ms, place %.2f ms, "
-                  "sort %.2f ms, boxes %.2f ms",
-                  t.triangles, ms[kDriver], ms[kKeep], ms[kPlace], ms[kSort], ms[kBoxes]);
-        }
-        c.DestroyQueryPool(c.device, t.pool, nullptr);
+        log_times(c, entry.second);
+        c.DestroyQueryPool(c.device, entry.second.pool, nullptr);
     }
     c.times.clear();
 }
@@ -567,11 +573,11 @@ void sort_pass(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t mode, 
                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
-// Sorts up to 65536 (key, triangle) pairs: blocks of 256 first, then merges them.
+// Sorts up to kMaxTriangles (key, triangle) pairs: blocks of 256 first, then merges them.
 void sort_triangles(Capture &c, VkCommandBuffer cmd, BuildPush push) {
     c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.sorter);
     sort_pass(c, cmd, push, 0, 0);
-    for (uint32_t height = 512; height <= 65536; height *= 2) {
+    for (uint32_t height = 512; height <= kMaxTriangles; height *= 2) {
         sort_pass(c, cmd, push, 1, height);
         for (uint32_t h = height / 2; h > 256; h /= 2) sort_pass(c, cmd, push, 2, h);
         sort_pass(c, cmd, push, 3, 0);
@@ -699,8 +705,8 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     time_end(c, cmd, timed);
     timed = time_start(c, cmd, kBoxes);
     step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
-    // 65536 triangles (the most here) halve 14 times down to a leaf of 4.
-    for (int level = 0; level < 14; level++) step(c, cmd, push, 5, 0, 16);
+    // kMaxTriangles halve 18 times down to a leaf of 4.
+    for (int level = 0; level < 18; level++) step(c, cmd, push, 5, 0, 16);
     time_end(c, cmd, timed);
     restore(c, cmd);
     if (++c.gpu_builds <= 10)
@@ -879,6 +885,7 @@ HOOK(VkResult, BeginCommandBuffer)(VkCommandBuffer cmd, const VkCommandBufferBeg
         c.bound.erase(cmd);
         auto timed = c.times.find(cmd);
         if (timed != c.times.end()) {
+            log_times(c, timed->second);
             timed->second.pieces.clear();
             timed->second.triangles = 0;
         }
@@ -1105,7 +1112,8 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
             allocate.memoryTypeIndex = find(wanted | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             allocated = allocate.memoryTypeIndex < memory.memoryTypeCount &&
                         c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS;
-            if (allocated) c->log("scene is in graphics card memory");
+            c->log(allocated ? "scene is in graphics card memory"
+                             : "scene did NOT fit in graphics card memory: this will be slow");
         }
         if (!allocated) {
             allocate.memoryTypeIndex = find(wanted);
