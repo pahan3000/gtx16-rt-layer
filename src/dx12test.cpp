@@ -209,7 +209,8 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         int right = 0, hits = 0;
         for (int i = 0; i < 256; i++) {
             float t, u, v;
-            const bool hit = expected(i, shift, &t, &u, &v);
+            int which = 0;  // not checked here
+            const bool hit = expected(i, shift, &t, &u, &v, &which);
             const float *r = data + i * 4;
             if (!hit) t = u = v = 0;
             right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&

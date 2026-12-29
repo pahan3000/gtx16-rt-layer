@@ -2,6 +2,8 @@
 setlocal
 cd /d "%~dp0"
 if not exist logs mkdir logs
+rem Remove the logs of earlier runs, so only new ones are sent.
+del /q logs\*.* logs.zip 2>nul
 set "VK_ADD_LAYER_PATH=%~dp0."
 set "VK_INSTANCE_LAYERS=VK_LAYER_GTX16_rt"
 set "GTX16_LOG=%~dp0logs\gtx16_layer.log"
