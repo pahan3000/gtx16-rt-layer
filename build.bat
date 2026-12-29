@@ -55,13 +55,29 @@ if (-not (Test-Path (Join-Path $vkd3d 'x64\d3d12core.dll'))) {
     }
 }
 
+# DXVK gives dxgi.dll, which games need to show a picture. Also downloaded once.
+$dxvk = Join-Path $deps 'dxvk-3.2.1'
+if (-not (Test-Path (Join-Path $dxvk 'x64\dxgi.dll'))) {
+    New-Item -ItemType Directory -Force $deps | Out-Null
+    $archive = Join-Path $deps 'dxvk.tar.gz'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $ProgressPreference = 'SilentlyContinue'
+    try { Invoke-WebRequest -UseBasicParsing 'https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz' -OutFile $archive }
+    catch { Stop-Build "DXVK download: $_" }
+    if ((Get-FileHash -LiteralPath $archive).Hash -ne '18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c') {
+        Stop-Build 'the DXVK download does not match'
+    }
+    tar -xf $archive -C $deps
+    if ($LASTEXITCODE -ne 0) { Stop-Build 'cannot unpack DXVK' }
+}
+
 $out = Join-Path $root 'out'
 New-Item -ItemType Directory -Force (Join-Path $out 'dx12') | Out-Null
 try {
     $files = 'build\Release\gtx16_layer.dll', 'build\Release\gtx16_layer.json', 'build\Release\gtx16_test.exe',
              'scripts\run_test.bat', 'scripts\run_dx12_test.bat', 'scripts\run_game.bat'
     foreach ($f in $files) { Copy-Item -LiteralPath $f -Destination $out -Force -ErrorAction Stop }
-    $dx = 'build\Release\gtx16_dx12test.exe', "$vkd3d\x64\d3d12.dll", "$vkd3d\x64\d3d12core.dll"
+    $dx = 'build\Release\gtx16_dx12test.exe', "$vkd3d\x64\d3d12.dll", "$vkd3d\x64\d3d12core.dll", "$dxvk\x64\dxgi.dll"
     foreach ($f in $dx) { Copy-Item -LiteralPath $f -Destination (Join-Path $out 'dx12') -Force -ErrorAction Stop }
 } catch { Stop-Build "copying files: $_" }
 Write-Host "BUILD OK. Files are in: $out"

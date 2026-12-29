@@ -24,6 +24,12 @@ jobs:
           7z x vkd3d.tar.zst
           7z x vkd3d.tar
           Invoke-WebRequest https://raw.githubusercontent.com/HansKristian-Work/vkd3d-proton/v3.2/LICENSE -OutFile vkd3d-proton-LICENSE.txt
+      - name: Get DXVK 3.2.1 (dxgi.dll)
+        run: |
+          Invoke-WebRequest https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz -OutFile dxvk.tar.gz
+          if ((Get-FileHash dxvk.tar.gz).Hash -ne '18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c') { throw 'DXVK download does not match' }
+          tar -xf dxvk.tar.gz
+          Invoke-WebRequest https://raw.githubusercontent.com/doitsujin/dxvk/v3.2.1/LICENSE -OutFile dxvk-LICENSE.txt
       - name: Collect files
         run: |
           mkdir out
@@ -38,6 +44,8 @@ jobs:
           copy vkd3d-proton-3.2/x64/d3d12.dll out/dx12/
           copy vkd3d-proton-3.2/x64/d3d12core.dll out/dx12/
           copy vkd3d-proton-LICENSE.txt out/dx12/
+          copy dxvk-3.2.1/x64/dxgi.dll out/dx12/
+          copy dxvk-LICENSE.txt out/dx12/
       - uses: actions/upload-artifact@v7
         with:
           name: gtx16-windows
