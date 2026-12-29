@@ -1,0 +1,77 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// Sorts the (key, triangle) pairs that build.comp makes, so triangles that are near each
+// other end up next to each other. A bitonic sort that works for any count: missing items
+// count as largest. Small blocks are sorted in shared memory, which saves many passes.
+// After changing this file run:
+//   glslangValidator --target-env vulkan1.2 --vn kSortShader src/sort.comp -o src/sort_shader.h
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sizes { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Pairs { uvec2 p[]; };
+
+layout(push_constant) uniform Push {  // as in build.comp; here step is the mode, count the height
+    uvec2 scene, work, vertices, indices, instances;
+    uint count, stride, indexBytes, first, step, to, objects;
+} push;
+
+const uint kSortAt = 128u + 4096u * 16u * 2u + 262144u * 48u;  // as in capture.cpp
+const uint kBlock = 256u;
+
+shared uvec2 local[kBlock];
+
+bool after(uvec2 a, uvec2 b) { return a.x > b.x || (a.x == b.x && a.y > b.y); }
+
+// The pair that thread t compares, for blocks of h items.
+uvec2 pair(uint t, uint h, bool flip) {
+    uint half_h = h / 2u, start = t / half_h * h, off = t % half_h;
+    return uvec2(start + off, start + (flip ? h - 1u - off : off + half_h));
+}
+
+void compare_local(uint h, bool flip) {
+    uvec2 at = pair(gl_LocalInvocationIndex, h, flip);
+    uvec2 a = local[at.x], b = local[at.y];
+    if (after(a, b)) {
+        local[at.x] = b;
+        local[at.y] = a;
+    }
+    memoryBarrierShared();
+    barrier();
+}
+
+void main() {
+    uint n = Sizes(push.work).v[0].w;
+    uint carry;
+    uint low = uaddCarry(push.work.x, kSortAt, carry);
+    Pairs pairs = Pairs(uvec2(low, push.work.y + carry));
+
+    if (push.step == 1u || push.step == 2u) {  // one pass over blocks too big for shared memory
+        uint t = gl_GlobalInvocationID.x;
+        if (t >= n) return;
+        uvec2 at = pair(t, push.count, push.step == 1u);
+        if (at.y >= n) return;
+        uvec2 a = pairs.p[at.x], b = pairs.p[at.y];
+        if (after(a, b)) {
+            pairs.p[at.x] = b;
+            pairs.p[at.y] = a;
+        }
+        return;
+    }
+    uint first = gl_WorkGroupID.x * kBlock, me = gl_LocalInvocationIndex;
+    if (first >= n) return;
+    for (uint i = me; i < kBlock; i += gl_WorkGroupSize.x)
+        local[i] = first + i < n ? pairs.p[first + i] : uvec2(0xffffffffu);
+    memoryBarrierShared();
+    barrier();
+    if (push.step == 0u) {  // sort the whole block
+        for (uint h = 2u; h <= kBlock; h *= 2u) {
+            compare_local(h, true);
+            for (uint s = h / 2u; s > 1u; s /= 2u) compare_local(s, false);
+        }
+    } else {  // the last steps of a merge
+        for (uint s = kBlock; s > 1u; s /= 2u) compare_local(s, false);
+    }
+    for (uint i = me; i < kBlock; i += gl_WorkGroupSize.x)
+        if (first + i < n) pairs.p[first + i] = local[i];
+}

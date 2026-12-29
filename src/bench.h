@@ -69,6 +69,16 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
                 }
             }
 
+    // Mix up the order of each object's triangles: games do not give them neatly in rows.
+    uint32_t random = 16;
+    for (uint32_t o = 0; o < kObjects; o++)
+        for (uint32_t i = kEach - 1; i > 0; i--) {
+            random = random * 1664525u + 1013904223u;
+            const uint32_t j = (random >> 8) % (i + 1);
+            float *a = vertex + (o * kEach + i) * 9, *b = vertex + (o * kEach + j) * 9;
+            for (int k = 0; k < 9; k++) std::swap(a[k], b[k]);
+        }
+
     VkAccelerationStructureKHR objects[kObjects + 1];
     VkAccelerationStructureGeometryKHR geometry[kObjects + 1];
     VkAccelerationStructureBuildGeometryInfoKHR builds[kObjects + 1];

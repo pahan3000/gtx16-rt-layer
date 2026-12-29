@@ -29,6 +29,12 @@ set "GTX16_SKIP_DRIVER=1"
 set "GTX16_LOG=%~dp0logs\gtx16_layer_skip.log"
 del logs\gtx16_layer_skip.log 2>nul
 gtx16_test.exe > logs\gtx16_test_skip.txt 2>&1
+rem The same without sorting the triangles, to compare.
+set "GTX16_NO_SORT=1"
+set "GTX16_LOG=%~dp0logs\gtx16_layer_unsorted.log"
+del logs\gtx16_layer_unsorted.log 2>nul
+gtx16_test.exe > logs\gtx16_test_unsorted.txt 2>&1
+set "GTX16_NO_SORT="
 set "GTX16_SKIP_DRIVER="
 set "GTX16_GPU_BUILD="
 set "GTX16_TIMES="
@@ -42,6 +48,9 @@ echo.
 echo Without the driver's own build:
 type logs\gtx16_test_skip.txt
 findstr /c:"build times" logs\gtx16_layer_skip.log
+echo.
+echo The same without sorting:
+type logs\gtx16_test_unsorted.txt
 echo.
 if exist logs\gtx16_layer.log (type logs\gtx16_layer.log) else (echo No layer log was written.)
 echo.

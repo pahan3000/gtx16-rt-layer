@@ -1,5 +1,6 @@
 #include "capture.h"
 #include "build_shader.h"
+#include "sort_shader.h"
 
 #include <algorithm>
 #include <cmath>
@@ -98,11 +99,12 @@ struct Kept {  // where an object's triangles are in the work buffer
 // The GPU build: at most this many placed objects, objects, and triangles kept of all objects.
 const uint32_t kMaxPlaced = 4096, kMaxObjects = 4096, kMaxKept = 262144;
 // The work buffer: sizes of later steps, objects, placed objects, kept triangles.
-const VkDeviceSize kObjectsAt = 64, kPlacedAt = kObjectsAt + kMaxObjects * 16,
-                   kStoreAt = kPlacedAt + kMaxPlaced * 16, kWorkBytes = kStoreAt + kMaxKept * 48;
+const VkDeviceSize kObjectsAt = 128, kPlacedAt = kObjectsAt + kMaxObjects * 16,
+                   kStoreAt = kPlacedAt + kMaxPlaced * 16, kSortAt = kStoreAt + kMaxKept * 48,
+                   kWorkBytes = kSortAt + 65536 * 8;  // 65536: most triangles in the scene
 
 // GTX16_TIMES=1: what one command buffer's builds spend their time on.
-enum Part { kDriver, kKeep, kPlace, kBoxes, kParts };
+enum Part { kDriver, kKeep, kPlace, kSort, kBoxes, kParts };
 const uint32_t kStamps = 256;  // two for every timed piece
 struct Times {
     VkQueryPool pool = VK_NULL_HANDLE;
@@ -131,6 +133,7 @@ struct Capture {
     std::unordered_map<VkCommandBuffer, Times> times;
     float tick = 0;  // nanoseconds per timestamp
     VkPipeline builder = VK_NULL_HANDLE;  // builds on the GPU; only with GTX16_GPU_BUILD=1
+    VkPipeline sorter = VK_NULL_HANDLE;
     VkPipelineLayout builder_layout = VK_NULL_HANDLE;
     std::unordered_map<VkCommandBuffer, Bound> bound;
     std::unordered_map<VkAccelerationStructureKHR, Kept> kept;  // objects for the GPU
@@ -530,8 +533,8 @@ void report_times(Capture &c) {
             for (uint32_t i = 0; i < count; i += 2)
                 ms[t.pieces[i / 2]] += double(at[i + 1] - at[i]) * c.tick / 1e6;
             c.log("build times for %u triangles: driver %.2f ms, copy %.2f ms, place %.2f ms, "
-                  "boxes %.2f ms",
-                  t.triangles, ms[kDriver], ms[kKeep], ms[kPlace], ms[kBoxes]);
+                  "sort %.2f ms, boxes %.2f ms",
+                  t.triangles, ms[kDriver], ms[kKeep], ms[kPlace], ms[kSort], ms[kBoxes]);
         }
         c.DestroyQueryPool(c.device, t.pool, nullptr);
     }
@@ -551,6 +554,29 @@ void step(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t number, uin
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                      VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+}
+
+// One pass of sort.comp. Its work size is in the third record of the work buffer.
+void sort_pass(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t mode, uint32_t height) {
+    push.step = mode;
+    push.count = height;
+    c.CmdPushConstants(cmd, c.builder_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    c.CmdDispatchIndirect(cmd, c.work_buffer, 32);
+    full_barrier(c, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+// Sorts up to 65536 (key, triangle) pairs: blocks of 256 first, then merges them.
+void sort_triangles(Capture &c, VkCommandBuffer cmd, BuildPush push) {
+    c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.sorter);
+    sort_pass(c, cmd, push, 0, 0);
+    for (uint32_t height = 512; height <= 65536; height *= 2) {
+        sort_pass(c, cmd, push, 1, height);
+        for (uint32_t h = height / 2; h > 256; h /= 2) sort_pass(c, cmd, push, 2, h);
+        sort_pass(c, cmd, push, 3, 0);
+    }
+    c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.builder);
 }
 
 // Puts the program's own pipeline and constants back.
@@ -659,7 +685,17 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     Times *timed = time_start(c, cmd, kPlace);
     step(c, cmd, push, 1, build.count);  // which object is each
     step(c, cmd, push, 2, 1);            // where its triangles go
-    step(c, cmd, push, 3, 0, 0);         // place the triangles
+    step(c, cmd, push, 6, 0, 0);         // the box around all triangles
+    step(c, cmd, push, 7, 0, 0);         // a sort key for every triangle
+    time_end(c, cmd, timed);
+    const char *unsorted = std::getenv("GTX16_NO_SORT");  // to measure what sorting gives
+    if (!unsorted || *unsorted != '1') {
+        timed = time_start(c, cmd, kSort);
+        sort_triangles(c, cmd, push);
+        time_end(c, cmd, timed);
+    }
+    timed = time_start(c, cmd, kPlace);
+    step(c, cmd, push, 3, 0, 0);         // place the triangles, in sorted order
     time_end(c, cmd, timed);
     timed = time_start(c, cmd, kBoxes);
     step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
@@ -1088,8 +1124,6 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     }
     if (ok && gpu_mode()) {
         VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        module.codeSize = sizeof(kBuildShader);
-        module.pCode = kBuildShader;
         VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BuildPush)};
         VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout.pushConstantRangeCount = 1;
@@ -1098,13 +1132,25 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         pipeline.stage.pName = "main";
-        if (c->CreatePipelineLayout(device, &layout, nullptr, &c->builder_layout) == VK_SUCCESS &&
-            c->CreateShaderModule(device, &module, nullptr, &pipeline.stage.module) == VK_SUCCESS) {
+        if (c->CreatePipelineLayout(device, &layout, nullptr, &c->builder_layout) == VK_SUCCESS) {
             pipeline.layout = c->builder_layout;
-            if (c->CreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr,
-                                          &c->builder) != VK_SUCCESS)
+            auto make = [&](const uint32_t *code, size_t size, VkPipeline &out) {
+                module.codeSize = size;
+                module.pCode = code;
+                if (c->CreateShaderModule(device, &module, nullptr, &pipeline.stage.module) !=
+                    VK_SUCCESS)
+                    return;
+                if (c->CreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr,
+                                              &out) != VK_SUCCESS)
+                    out = VK_NULL_HANDLE;
+                c->DestroyShaderModule(device, pipeline.stage.module, nullptr);
+            };
+            make(kBuildShader, sizeof(kBuildShader), c->builder);
+            make(kSortShader, sizeof(kSortShader), c->sorter);
+            if (!c->sorter && c->builder) {
+                c->DestroyPipeline(device, c->builder, nullptr);
                 c->builder = VK_NULL_HANDLE;
-            c->DestroyShaderModule(device, pipeline.stage.module, nullptr);
+            }
         }
         // The work buffer, in graphics card memory.
         VkBufferCreateInfo work{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1151,6 +1197,7 @@ void capture_destroy(Capture *c) {
     if (c->work_buffer) c->DestroyBuffer(c->device, c->work_buffer, nullptr);
     if (c->work_memory) c->FreeMemory(c->device, c->work_memory, nullptr);
     if (c->builder) c->DestroyPipeline(c->device, c->builder, nullptr);
+    if (c->sorter) c->DestroyPipeline(c->device, c->sorter, nullptr);
     if (c->builder_layout) c->DestroyPipelineLayout(c->device, c->builder_layout, nullptr);
     if (c->scene_buffer) c->DestroyBuffer(c->device, c->scene_buffer, nullptr);
     if (c->scene_memory) c->FreeMemory(c->device, c->scene_memory, nullptr);

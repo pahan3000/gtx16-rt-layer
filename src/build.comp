@@ -11,13 +11,16 @@ layout(local_size_x = 64) in;
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vectors { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Records { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Atoms { uint a[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Pairs { uvec2 p[]; };
 
 layout(push_constant) uniform Push {
     uvec2 scene, work, vertices, indices, instances;
     uint count, stride, indexBytes, first, step, to, objects;
 } push;
 
-const uint kObjects = 64u, kPlaced = kObjects + 4096u * 16u, kStore = kPlaced + 4096u * 16u;
+const uint kObjects = 128u, kPlaced = kObjects + 4096u * 16u, kStore = kPlaced + 4096u * 16u;
+const uint kSortAt = kStore + 262144u * 48u;  // (key, triangle) for every triangle of the scene
 const uint kMaxScene = 65536u, kLeaf = 4u;
 
 uvec2 at(uvec2 address, uint bytes) {
@@ -95,13 +98,15 @@ void count_all() {
     Records sizes = Records(push.work);
     sizes.v[0] = uvec4((total + 63u) / 64u, 1u, 1u, total);
     sizes.v[1] = uvec4((nodes + 63u) / 64u, 1u, 1u, nodes);
+    sizes.v[2] = uvec4((total + 127u) / 128u, 1u, 1u, 0u);  // for sort.comp
+    sizes.v[3] = uvec4(0xffffffffu);  // the box around all triangle middles
+    sizes.v[4] = uvec4(0u);
     Vectors(push.scene).v[0] = vec4(float(nodes), 0.0, 0.0, 0.0);
 }
 
-// Writes one triangle of the scene where its object is placed.
-void place_triangle(uint me) {
-    Records sizes = Records(push.work);
-    if (me >= sizes.v[0].w) return;
+// The corners of triangle number `me` of the scene, counted object by object, where its
+// object is placed.
+void placed_corners(uint me, out vec3 moved[3]) {
     Records placed = Records(at(push.work, kPlaced));
     uint low = 0u, high = push.count;  // the last placed object that starts at or before me
     while (high - low > 1u) {
@@ -112,17 +117,81 @@ void place_triangle(uint me) {
     uvec4 p = placed.v[low];
     Words m = Words(at(push.instances, low * 64u));  // 3 rows of 4
     Vectors store = Vectors(at(push.work, kStore));
-    Vectors scene = Vectors(push.scene);
-    uint corners = 1u + sizes.v[1].w * 2u;
     for (uint k = 0u; k < 3u; k++) {
         vec4 v = store.v[(p.x + me - p.z) * 3u + k];
-        vec3 moved;
         for (uint row = 0u; row < 3u; row++)
-            moved[row] = dot(vec4(uintBitsToFloat(m.w[row * 4u]), uintBitsToFloat(m.w[row * 4u + 1u]),
-                                  uintBitsToFloat(m.w[row * 4u + 2u]),
-                                  uintBitsToFloat(m.w[row * 4u + 3u])), v);
-        scene.v[corners + me * 3u + k] = vec4(moved, 0.0);
+            moved[k][row] = dot(vec4(uintBitsToFloat(m.w[row * 4u]), uintBitsToFloat(m.w[row * 4u + 1u]),
+                                     uintBitsToFloat(m.w[row * 4u + 2u]),
+                                     uintBitsToFloat(m.w[row * 4u + 3u])), v);
     }
+}
+
+// Floats as whole numbers that keep their order, because only those have atomic min and max.
+uint ordered(float f) {
+    uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u;
+}
+float unordered(uint u) {
+    return uintBitsToFloat((u & 0x80000000u) != 0u ? u & 0x7fffffffu : ~u);
+}
+
+// Three times the middle of triangle me. False if it is switched off (not a number).
+bool middle_of(uint me, out vec3 middle) {
+    vec3 c[3];
+    placed_corners(me, c);
+    middle = c[0] + c[1] + c[2];
+    return !any(isnan(middle)) && !any(isinf(middle));
+}
+
+// Grows the box around all triangle middles.
+void grow_bounds(uint me) {
+    Records sizes = Records(push.work);
+    vec3 middle;
+    if (me >= sizes.v[0].w || !middle_of(me, middle)) return;
+    Atoms box = Atoms(at(push.work, 48u));  // sizes.v[3] and sizes.v[4]
+    for (uint k = 0u; k < 3u; k++) {
+        atomicMin(box.a[k], ordered(middle[k]));
+        atomicMax(box.a[4u + k], ordered(middle[k]));
+    }
+}
+
+// Spreads 10 bits so that there are two empty bits after each.
+uint spread(uint v) {
+    v = (v | (v << 16)) & 0x030000ffu;
+    v = (v | (v << 8)) & 0x0300f00fu;
+    v = (v | (v << 4)) & 0x030c30c3u;
+    return (v | (v << 2)) & 0x09249249u;
+}
+
+// A key that is close for triangles that are close (a Morton code of the middle).
+void make_key(uint me) {
+    Records sizes = Records(push.work);
+    if (me >= sizes.v[0].w) return;
+    uint key = 0xffffffffu;
+    vec3 middle;
+    if (middle_of(me, middle)) {
+        vec3 lo, hi;
+        for (uint k = 0u; k < 3u; k++) {
+            lo[k] = unordered(sizes.v[3][k]);
+            hi[k] = unordered(sizes.v[4][k]);
+        }
+        vec3 size = hi - lo;  // the same scale for all directions
+        float scale = 1023.0 / max(max(size.x, size.y), max(size.z, 1e-20));
+        uvec3 cell = uvec3(clamp((middle - lo) * scale, vec3(0.0), vec3(1023.0)));
+        key = spread(cell.x) | (spread(cell.y) << 1) | (spread(cell.z) << 2);
+    }
+    Pairs(at(push.work, kSortAt)).p[me] = uvec2(key, me);
+}
+
+// Writes the triangle that sorting put at place me into the scene.
+void place_triangle(uint me) {
+    Records sizes = Records(push.work);
+    if (me >= sizes.v[0].w) return;
+    vec3 c[3];
+    placed_corners(Pairs(at(push.work, kSortAt)).p[me].y, c);
+    Vectors scene = Vectors(push.scene);
+    uint corners = 1u + sizes.v[1].w * 2u;
+    for (uint k = 0u; k < 3u; k++) scene.v[corners + me * 3u + k] = vec4(c[k], 0.0);
 }
 
 void make_node(uint me) {
@@ -180,5 +249,7 @@ void main() {
     else if (push.step == 2u) { if (me == 0u) count_all(); }
     else if (push.step == 3u) place_triangle(me);
     else if (push.step == 4u) make_node(me);
-    else merge_node(me);
+    else if (push.step == 5u) merge_node(me);
+    else if (push.step == 6u) grow_bounds(me);
+    else make_key(me);
 }
