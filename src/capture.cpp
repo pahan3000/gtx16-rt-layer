@@ -838,6 +838,9 @@ HOOK(VkResult, AllocateMemory)(VkDevice device, const VkMemoryAllocateInfo *info
     if (r == VK_SUCCESS) {
         std::lock_guard<std::mutex> guard(c.lock);
         c.memories[*out] = Memory{info->memoryTypeIndex};
+    } else {
+        c.log("memory allocation FAILED: %d, %u MB, type %u", (int)r,
+              (unsigned)(info->allocationSize >> 20), info->memoryTypeIndex);
     }
     return r;
 }

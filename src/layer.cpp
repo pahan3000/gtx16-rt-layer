@@ -5,6 +5,8 @@
 #include "capture.h"
 #include "rayquery.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +28,9 @@ void logf(const char *fmt, ...) {
     const char *path = std::getenv("GTX16_LOG");
     FILE *f = std::fopen(path && *path ? path : "gtx16_layer.log", "a");
     if (!f) return;
+    // Seconds since the first line, to see what happened just before a crash.
+    static const auto start = std::chrono::steady_clock::now();
+    std::fprintf(f, "[%8.2f] ", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     va_list args;
     va_start(args, fmt);
     std::vfprintf(f, fmt, args);
@@ -42,6 +47,7 @@ struct InstanceData {
     PFN_vkGetPhysicalDeviceProperties props;
     PFN_vkGetPhysicalDeviceMemoryProperties memory;
     PFN_vkGetPhysicalDeviceFeatures2 features2;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 memory2;
 };
 
 struct DeviceData {
@@ -56,6 +62,13 @@ struct DeviceData {
     uint64_t scene = 0;          // address of their BVH; 0: every ray misses
     unsigned shaders = 0;
     unsigned ray_query_shaders = 0;
+    // For the crash log.
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 memory2 = nullptr;  // null: no memory report
+    PFN_vkAllocateMemory allocate = nullptr;
+    PFN_vkWaitSemaphores wait_semaphores = nullptr;
+    PFN_vkWaitForFences wait_fences = nullptr;
+    PFN_vkQueuePresentKHR present = nullptr;
 };
 
 std::unordered_map<void *, InstanceData> g_instances;
@@ -121,6 +134,83 @@ void count_rewrite(VkDevice device) {
     if (n <= 20 || n % 100 == 0) logf("ray query shader rewritten (%u so far)", n);
 }
 
+// How much graphics card memory the program uses, and how much Windows lets it have.
+void log_memory(const DeviceData &data) {
+    if (!data.memory2) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                             &budget};
+    data.memory2(data.gpu, &memory);
+    const auto &m = memory.memoryProperties;
+    for (uint32_t i = 0; i < m.memoryHeapCount; i++)
+        if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            logf("memory: heap %u uses %u MB, budget %u MB", i, (unsigned)(budget.heapUsage[i] >> 20),
+                 (unsigned)(budget.heapBudget[i] >> 20));
+}
+
+// Only the first time: after that every call fails the same way.
+void check_lost(const DeviceData &data, VkResult result, const char *call) {
+    static std::atomic<bool> said{false};
+    if (result != VK_ERROR_DEVICE_LOST || said.exchange(true)) return;
+    logf("GRAPHICS CARD LOST, first seen in %s (shader modules: %u, ray query rewritten: %u)", call,
+         data.shaders, data.ray_query_shaders);
+    log_memory(data);
+}
+
+void check_pipeline(const DeviceData &data, VkResult result, const char *kind) {
+    static std::atomic<unsigned> failed{0};
+    check_lost(data, result, kind);
+    if (result < 0 && ++failed <= 20) logf("%s pipeline FAILED: %d", kind, (int)result);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
+                                              const VkAllocationCallbacks *alloc,
+                                              VkDeviceMemory *out) {
+    const DeviceData data = device_of(device);
+    const VkResult result = data.allocate(device, info, alloc, out);
+    static std::atomic<unsigned> failed{0};
+    if (result != VK_SUCCESS && ++failed <= 20) {
+        logf("memory allocation FAILED: %d, %u MB, type %u", (int)result,
+             (unsigned)(info->allocationSize >> 20), info->memoryTypeIndex);
+        log_memory(data);
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *info,
+                                              uint64_t timeout) {
+    const DeviceData data = device_of(device);
+    const VkResult result = data.wait_semaphores(device, info, timeout);
+    check_lost(data, result, "vkWaitSemaphores");
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, const VkFence *fences,
+                                             VkBool32 all, uint64_t timeout) {
+    const DeviceData data = device_of(device);
+    const VkResult result = data.wait_fences(device, count, fences, all, timeout);
+    check_lost(data, result, "vkWaitForFences");
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
+    DeviceData data;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        data = g_devices[key(queue)];
+    }
+    const VkResult result = data.present(queue, info);
+    check_lost(data, result, "vkQueuePresentKHR");
+    // Memory use every 10 seconds, while pictures are shown.
+    static std::atomic<long long> next{0};
+    const long long now = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count();
+    long long due = next.load();
+    if (now >= due && next.compare_exchange_strong(due, now + 10)) log_memory(data);
+    return result;
+}
+
 // Some programs put the shader code inside the pipeline instead of a shader module.
 // This swaps in the new code for one call and puts the old code back afterwards.
 struct InlineShaders {
@@ -160,7 +250,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     InlineShaders shaders;
     if (data.fake)
         for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.scene, infos[i].stage);
-    return data.create_compute(device, cache, count, infos, alloc, out);
+    const VkResult result = data.create_compute(device, cache, count, infos, alloc, out);
+    check_pipeline(data, result, "compute");
+    return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(
@@ -172,7 +264,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; infos[i].pStages && j < infos[i].stageCount; j++)
                 shaders.patch(device, data.scene, infos[i].pStages[j]);
-    return data.create_graphics(device, cache, count, infos, alloc, out);
+    const VkResult result = data.create_graphics(device, cache, count, infos, alloc, out);
+    check_pipeline(data, result, "graphics");
+    return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateRayTracingPipelinesKHR(
@@ -186,7 +280,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRayTracingPipelinesKHR(
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; j < infos[i].stageCount; j++)
                 shaders.patch(device, data.scene, infos[i].pStages[j]);
-    return data.create_ray_tracing(device, deferred, cache, count, infos, alloc, out);
+    const VkResult result =
+        data.create_ray_tracing(device, deferred, cache, count, infos, alloc, out);
+    check_pipeline(data, result, "ray tracing");
+    return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice gpu,
@@ -267,6 +364,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info,
     GET(props, vkGetPhysicalDeviceProperties);
     GET(memory, vkGetPhysicalDeviceMemoryProperties);
     GET(features2, vkGetPhysicalDeviceFeatures2);
+    GET(memory2, vkGetPhysicalDeviceMemoryProperties2);
 #undef GET
     if (!data.features2)
         data.features2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(*out, "vkGetPhysicalDeviceFeatures2KHR");
@@ -380,6 +478,19 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     data.create_ray_tracing =
         (PFN_vkCreateRayTracingPipelinesKHR)gdpa(*out, "vkCreateRayTracingPipelinesKHR");
     data.fake = fake;
+    data.gpu = gpu;
+    uint32_t n = 0;
+    inst.enum_ext(gpu, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    inst.enum_ext(gpu, nullptr, &n, exts.data());
+    for (const auto &e : exts)
+        if (!std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) data.memory2 = inst.memory2;
+    data.allocate = (PFN_vkAllocateMemory)gdpa(*out, "vkAllocateMemory");
+    data.wait_semaphores = (PFN_vkWaitSemaphores)gdpa(*out, "vkWaitSemaphores");
+    if (!data.wait_semaphores)
+        data.wait_semaphores = (PFN_vkWaitSemaphores)gdpa(*out, "vkWaitSemaphoresKHR");
+    data.wait_fences = (PFN_vkWaitForFences)gdpa(*out, "vkWaitForFences");
+    data.present = (PFN_vkQueuePresentKHR)gdpa(*out, "vkQueuePresentKHR");
     if (fake && triangle_mode() && inst.memory) {
         VkPhysicalDeviceMemoryProperties memory;
         inst.memory(gpu, &memory);
@@ -404,6 +515,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     }
     logf("device destroyed (shader modules: %u, ray query shaders rewritten: %u)", data.shaders,
          data.ray_query_shaders);
+    log_memory(data);
     capture_destroy(data.capture);
     data.destroy(device, alloc);
 }
@@ -429,8 +541,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
         logf("shader module #%u: %u bytes, ray query: %s", number, (unsigned)info->codeSize,
              ray ? "YES" : "no");
     std::vector<uint32_t> changed;
-    if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, scene))
+    if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, scene)) {
+        if (fake && ray) logf("ray query shader #%u NOT rewritten: the driver gets it as it is", number);
         return next(device, info, alloc, out);
+    }
     count_rewrite(device);
     VkShaderModuleCreateInfo copy = *info;
     copy.pCode = changed.data();
@@ -526,6 +640,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
                                                               : nullptr;
     }
     HOOK("vkCreateGraphicsPipelines", CreateGraphicsPipelines);
+    HOOK("vkAllocateMemory", AllocateMemory);
+    if (!std::strcmp(wanted, "vkWaitForFences")) return (PFN_vkVoidFunction)WaitForFences;
+    if (!std::strcmp(wanted, "vkWaitSemaphores") || !std::strcmp(wanted, "vkWaitSemaphoresKHR"))
+        return next(device, wanted) ? (PFN_vkVoidFunction)WaitSemaphores : nullptr;
+    if (!std::strcmp(wanted, "vkQueuePresentKHR"))
+        return next(device, wanted) ? (PFN_vkVoidFunction)QueuePresentKHR : nullptr;
     if (!std::strcmp(wanted, "vkCreateRayTracingPipelinesKHR"))
         return next(device, wanted) ? (PFN_vkVoidFunction)CreateRayTracingPipelinesKHR : nullptr;
     return next(device, wanted);
