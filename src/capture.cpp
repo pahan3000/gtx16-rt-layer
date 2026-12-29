@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -12,11 +14,13 @@
     X(AllocateMemory) X(FreeMemory) X(MapMemory) X(UnmapMemory) X(CreateBuffer)               \
     X(DestroyBuffer) X(BindBufferMemory) X(BindBufferMemory2)                            \
     X(GetBufferDeviceAddress) X(BeginCommandBuffer) X(QueueSubmit) X(QueueSubmit2)            \
-    X(CmdBuildAccelerationStructuresKHR) X(MapMemory2KHR) X(UnmapMemory2KHR)
+    X(CmdBuildAccelerationStructuresKHR)          \
+    X(GetAccelerationStructureDeviceAddressKHR) X(DestroyAccelerationStructureKHR)            \
+    X(CmdCopyAccelerationStructureKHR) X(MapMemory2KHR) X(UnmapMemory2KHR)
 
 namespace {
 
-const uint32_t kMaxTriangles = 65536, kLeaf = 4;
+const uint32_t kMaxTriangles = 262144, kLeaf = 4;
 // Header, at most two nodes per triangle (2 vec4 each), three corners per triangle.
 const VkDeviceSize kSceneBytes = (1 + kMaxTriangles * 7) * 16;
 
@@ -34,9 +38,18 @@ struct Geometry {
     VkAccelerationStructureGeometryTrianglesDataKHR data;
     VkAccelerationStructureBuildRangeInfoKHR range;
 };
-using Build = std::vector<Geometry>;
 struct Triangle {
     float p[3][3];
+};
+using Mesh = std::shared_ptr<const std::vector<Triangle>>;  // the triangles of one object
+// One thing a command buffer does with acceleration structures, done again at every submit.
+struct Build {
+    enum Kind { Object, Scene, Copy } kind;
+    VkAccelerationStructureKHR to = VK_NULL_HANDLE, from = VK_NULL_HANDLE;
+    std::vector<Geometry> geometry;  // Object
+    VkDeviceAddress instances = 0;   // Scene: where the list of placed objects is
+    uint32_t count = 0;
+    bool pointers = false;  // the list holds addresses of instances
 };
 
 }  // namespace
@@ -53,6 +66,9 @@ struct Capture {
     std::unordered_map<VkBuffer, Buffer> buffers;
     std::unordered_map<VkDeviceMemory, Memory> memories;
     std::unordered_map<VkCommandBuffer, std::vector<Build>> builds;
+    std::unordered_map<VkAccelerationStructureKHR, Mesh> meshes;
+    std::unordered_map<uint64_t, VkAccelerationStructureKHR> objects;  // by device address
+    unsigned updates = 0;
     VkBuffer scene_buffer = VK_NULL_HANDLE;
     VkDeviceMemory scene_memory = VK_NULL_HANDLE;
     float *scene = nullptr;
@@ -97,16 +113,32 @@ bool read(Capture &c, VkDeviceAddress from, VkDeviceSize bytes, std::vector<char
     return false;
 }
 
+// Moves a triangle by a 3x4 matrix (rotation, size and position).
+Triangle moved(const Triangle &t, const float (&m)[3][4]) {
+    Triangle out;
+    for (int p = 0; p < 3; p++)
+        for (int k = 0; k < 3; k++)
+            out.p[p][k] = m[k][0] * t.p[p][0] + m[k][1] * t.p[p][1] + m[k][2] * t.p[p][2] + m[k][3];
+    return out;
+}
+
 // Returns null when fine, else why the triangles cannot be read.
 const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle> &out) {
-    for (const Geometry &g : build) {
+    for (const Geometry &g : build.geometry) {
         const auto &d = g.data;
         const uint32_t count = g.range.primitiveCount;
         if (!count) continue;
         if (d.vertexFormat != VK_FORMAT_R32G32B32_SFLOAT &&
             d.vertexFormat != VK_FORMAT_R32G32B32A32_SFLOAT)
             return "this vertex format is not supported yet";
-        if (d.transformData.deviceAddress) return "geometry transforms are not supported yet";
+        VkTransformMatrixKHR transform;
+        if (d.transformData.deviceAddress) {
+            std::vector<char> bytes;
+            if (!read(c, d.transformData.deviceAddress + g.range.transformOffset, sizeof(transform),
+                      bytes))
+                return "the CPU cannot read a geometry transform";
+            std::memcpy(&transform, bytes.data(), sizeof(transform));
+        }
         if (count > kMaxTriangles - out.size()) return "too many triangles";
         std::vector<uint32_t> index(count * 3);
         std::vector<char> raw;
@@ -137,7 +169,8 @@ const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle>
             bool real = true;  // Vulkan uses NaN to switch a triangle off
             for (const auto &p : t.p)
                 for (float x : p) real &= std::isfinite(x);
-            if (real) out.push_back(t);
+            if (real)
+                out.push_back(d.transformData.deviceAddress ? moved(t, transform.matrix) : t);
         }
     }
     return nullptr;
@@ -180,27 +213,83 @@ uint32_t build_node(std::vector<Triangle> &tris, uint32_t first, uint32_t last, 
     return me;
 }
 
-void update_scene(Capture &c, const Build &build) {
-    if (!c.address) return;  // there is no scene buffer
-    std::vector<Triangle> tris;
-    if (const char *why = read_triangles(c, build, tris)) {
-        c.log("scene not updated: %s", why);
+// Reads the triangles of one object and keeps them for when it is placed in the scene.
+void update_object(Capture &c, const Build &build) {
+    auto tris = std::make_shared<std::vector<Triangle>>();
+    if (const char *why = read_triangles(c, build, *tris)) {
+        c.log("object not read: %s", why);
+        c.meshes.erase(build.to);
         return;
     }
-    if (tris.empty()) return;
+    c.meshes[build.to] = std::move(tris);
+}
+
+// Places every object where the program says and builds one BVH over all of them.
+void update_scene(Capture &c, const Build &build) {
+    if (!c.address) return;  // there is no scene buffer
+    std::vector<char> list, one;
+    const VkDeviceSize step = build.pointers ? 8 : sizeof(VkAccelerationStructureInstanceKHR);
+    if (build.count && !read(c, build.instances, build.count * step, list)) {
+        c.log("scene not updated: the CPU cannot read the list of objects");
+        return;
+    }
+    std::vector<Triangle> tris;
+    uint32_t placed = 0, missing = 0;
+    for (uint32_t i = 0; i < build.count; i++) {
+        VkAccelerationStructureInstanceKHR instance;
+        const char *source = list.data() + i * step;
+        if (build.pointers) {
+            VkDeviceAddress at;
+            std::memcpy(&at, source, 8);
+            if (!read(c, at, sizeof(instance), one)) {
+                missing++;
+                continue;
+            }
+            source = one.data();
+        }
+        std::memcpy(&instance, source, sizeof(instance));
+        if (!instance.mask || !instance.accelerationStructureReference) continue;  // switched off
+        auto object = c.objects.find(instance.accelerationStructureReference);
+        auto mesh = object == c.objects.end() ? c.meshes.end() : c.meshes.find(object->second);
+        if (mesh == c.meshes.end()) {
+            missing++;
+            continue;
+        }
+        if (mesh->second->size() > kMaxTriangles - tris.size()) {
+            c.log("scene not updated: too many triangles");
+            return;
+        }
+        for (const Triangle &t : *mesh->second)
+            tris.push_back(moved(t, instance.transform.matrix));
+        placed++;
+    }
     uint32_t used = 0;
-    build_node(tris, 0, (uint32_t)tris.size(), c.scene + 4, used);
+    if (!tris.empty()) build_node(tris, 0, (uint32_t)tris.size(), c.scene + 4, used);
     float *corner = c.scene + 4 + used * 8;
     for (const Triangle &t : tris)
         for (int p = 0; p < 3; p++, corner += 4) std::memcpy(corner, t.p[p], 12);
     c.scene[0] = (float)used;
-    c.log("scene: %u triangles read from the program", (unsigned)tris.size());
+    if (++c.updates <= 20 || c.updates % 100 == 0)
+        c.log("scene %u: %u objects, %u triangles, %u objects missing", c.updates, placed,
+              (unsigned)tris.size(), missing);
 }
 
 void submitted(Capture &c, VkCommandBuffer cmd) {
     auto found = c.builds.find(cmd);
     if (found == c.builds.end()) return;
-    for (const Build &build : found->second) update_scene(c, build);
+    for (const Build &build : found->second) {
+        if (build.kind == Build::Object) {
+            update_object(c, build);
+        } else if (build.kind == Build::Scene) {
+            update_scene(c, build);
+        } else {  // programs often copy an object to make it smaller
+            auto mesh = c.meshes.find(build.from);
+            if (mesh != c.meshes.end()) {
+                const Mesh shared = mesh->second;
+                c.meshes[build.to] = shared;
+            }
+        }
+    }
 }
 
 #define HOOK(ret, name) VKAPI_ATTR ret VKAPI_CALL name
@@ -309,19 +398,56 @@ HOOK(VkResult, BeginCommandBuffer)(VkCommandBuffer cmd, const VkCommandBufferBeg
     }
     return c.BeginCommandBuffer(cmd, info);
 }
+HOOK(VkDeviceAddress, GetAccelerationStructureDeviceAddressKHR)(
+    VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *info) {
+    Capture &c = of(device);
+    const VkDeviceAddress address = c.GetAccelerationStructureDeviceAddressKHR(device, info);
+    std::lock_guard<std::mutex> guard(c.lock);
+    c.objects[address] = info->accelerationStructure;
+    return address;
+}
+HOOK(void, DestroyAccelerationStructureKHR)(VkDevice device, VkAccelerationStructureKHR object,
+                                            const VkAllocationCallbacks *alloc) {
+    Capture &c = of(device);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        c.meshes.erase(object);
+        for (auto i = c.objects.begin(); i != c.objects.end();)
+            i = i->second == object ? c.objects.erase(i) : std::next(i);
+    }
+    c.DestroyAccelerationStructureKHR(device, object, alloc);
+}
+HOOK(void, CmdCopyAccelerationStructureKHR)(VkCommandBuffer cmd,
+                                            const VkCopyAccelerationStructureInfoKHR *info) {
+    Capture &c = of(cmd);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        Build build{Build::Copy};
+        build.from = info->src;
+        build.to = info->dst;
+        c.builds[cmd].push_back(build);
+    }
+    c.CmdCopyAccelerationStructureKHR(cmd, info);
+}
 HOOK(void, CmdBuildAccelerationStructuresKHR)(
     VkCommandBuffer cmd, uint32_t count, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
     const VkAccelerationStructureBuildRangeInfoKHR *const *ranges) {
     Capture &c = of(cmd);
     for (uint32_t i = 0; i < count; i++) {
-        if (infos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) continue;
-        Build build;
+        const bool top = infos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        Build build{top ? Build::Scene : Build::Object};
+        build.to = infos[i].dstAccelerationStructure;
         for (uint32_t j = 0; j < infos[i].geometryCount; j++) {
             const auto &g = infos[i].pGeometries ? infos[i].pGeometries[j] : *infos[i].ppGeometries[j];
-            if (g.geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
-                build.push_back({g.geometry.triangles, ranges[i][j]});
+            if (!top && g.geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+                build.geometry.push_back({g.geometry.triangles, ranges[i][j]});
+            } else if (top && g.geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+                build.instances =
+                    g.geometry.instances.data.deviceAddress + ranges[i][j].primitiveOffset;
+                build.count = ranges[i][j].primitiveCount;
+                build.pointers = g.geometry.instances.arrayOfPointers;
+            }
         }
-        if (build.empty()) continue;
         std::lock_guard<std::mutex> guard(c.lock);
         c.builds[cmd].push_back(std::move(build));
     }

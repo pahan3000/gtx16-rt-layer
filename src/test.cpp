@@ -31,12 +31,14 @@ static int fail(const char *why) {
 
 // The right answer for ray number i, worked out here on the CPU by testing every triangle.
 // Ray i starts at (x,y,-1) and goes forward.
-static bool expected(int i, float *t, float *u, float *v) {
-    const double o[3] = {(i % 16 + 0.37f) / 8.0f - 1.0f, (i / 16 + 0.53f) / 8.0f - 1.0f, -1.0};
+static bool expected(int i, const float *shift, float *t, float *u, float *v) {
+    // Moving the whole scene is the same as moving the ray the other way.
+    const double o[3] = {(i % 16 + 0.37f) / 8.0f - 1.0f - shift[0],
+                         (i / 16 + 0.53f) / 8.0f - 1.0f - shift[1], -1.0 - shift[2]};
     bool hit = false;
     double best = 100.0;
     for (const auto &tri : kScene) {
-        // The test gives the layer a mirrored copy of the scene (x is negated).
+        // The test places its objects so that the scene is mirrored (x is negated).
         const double ax = -tri[0], ay = tri[1], az = tri[2];
         const double e1x = -tri[3] - ax, e1y = tri[4] - ay, e1z = tri[5] - az;
         const double e2x = -tri[6] - ax, e2y = tri[7] - ay, e2z = tri[8] - az;
@@ -166,68 +168,118 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     cbai.commandBufferCount = 1;
     VkCommandBuffer cmd;
     OK(vkAllocateCommandBuffers(device, &cbai, &cmd));
-    // Give the triangles to Vulkan like a program does: build an acceleration structure.
+    // Give the triangles to Vulkan like a program does: two objects, each placed in the scene.
     D(vkCreateAccelerationStructureKHR); D(vkDestroyAccelerationStructureKHR);
     D(vkGetAccelerationStructureBuildSizesKHR); D(vkCmdBuildAccelerationStructuresKHR);
-    D(vkUnmapMemory);
-    const uint32_t triangles = sizeof(kScene) / sizeof(kScene[0]);
-    VkBuffer input[4];
-    VkDeviceMemory input_memory[4];
-    VkDeviceAddress vertex_at, index_at, scratch_at, unused;
+    D(vkGetAccelerationStructureDeviceAddressKHR); D(vkUnmapMemory);
+    const uint32_t triangles = sizeof(kScene) / sizeof(kScene[0]), half = triangles / 2;
+    std::vector<VkBuffer> buffers;
+    std::vector<VkDeviceMemory> memories;
+    auto input = [&](VkDeviceSize bytes, VkBufferUsageFlags usage, VkDeviceAddress *at) {
+        VkBuffer b = VK_NULL_HANDLE;
+        VkDeviceMemory m = VK_NULL_HANDLE;
+        void *p = make_input(device, gdpa, types, bytes, usage, at, &b, &m);
+        buffers.push_back(b);
+        memories.push_back(m);
+        return p;
+    };
     const VkBufferUsageFlags source =
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
-    float *vertex = (float *)make_input(device, gdpa, types, triangles * 9 * 4, source, &vertex_at,
-                                        &input[0], &input_memory[0]);
-    uint32_t *index = (uint32_t *)make_input(device, gdpa, types, triangles * 3 * 4, source,
-                                             &index_at, &input[1], &input_memory[1]);
-    if (!vertex || !index) return fail("BVH test: could not make the input buffers");
+    VkDeviceAddress vertex_at, index_at, instance_at, unused;
+    float *vertex = (float *)input(triangles * 9 * 4, source, &vertex_at);
+    uint32_t *index = (uint32_t *)input(triangles * 3 * 4, source, &index_at);
+    auto *object_list = (VkAccelerationStructureInstanceKHR *)input(
+        2 * sizeof(VkAccelerationStructureInstanceKHR), source, &instance_at);
+    if (!vertex || !index || !object_list) return fail("BVH test: could not make the input buffers");
     for (uint32_t i = 0; i < triangles * 3; i++) {
         const float *p = kScene[i / 3] + (i % 3) * 3;
-        const uint32_t slot = triangles * 3 - 1 - i;  // backwards, so the indices matter
-        vertex[slot * 3] = -p[0];
-        vertex[slot * 3 + 1] = p[1];
+        const uint32_t n = i < half * 3 ? half * 3 : (triangles - half) * 3;
+        const uint32_t base = i < half * 3 ? 0 : half * 3;
+        const uint32_t slot = base + n - 1 - (i - base);  // backwards, so the indices matter
+        const float x = -p[0], y = p[1];                  // where it must end up
+        const bool first = i < half * 3;
+        vertex[slot * 3] = first ? p[0] : y - 0.25f;  // undo the object's own placement
+        vertex[slot * 3 + 1] = first ? p[1] : 0.5f - x;
         vertex[slot * 3 + 2] = p[2];
-        index[i] = slot;
+        index[i] = slot - base;
     }
-    vkUnmapMemory(device, input_memory[1]);  // the layer must cope with unmapped memory too
+    vkUnmapMemory(device, memories[1]);  // the layer must cope with unmapped memory too
 
-    VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
-    geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    auto &mesh = geometry.geometry.triangles;
-    mesh.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-    mesh.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-    mesh.vertexData.deviceAddress = vertex_at;
-    mesh.vertexStride = 12;
-    mesh.maxVertex = triangles * 3 - 1;
-    mesh.indexType = VK_INDEX_TYPE_UINT32;
-    mesh.indexData.deviceAddress = index_at;
-    VkAccelerationStructureBuildGeometryInfoKHR build{
-        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-    build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-    build.geometryCount = 1;
-    build.pGeometries = &geometry;
-    VkAccelerationStructureBuildSizesInfoKHR sizes{
-        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-    vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                                            &build, &triangles, &sizes);
-    if (!make_input(device, gdpa, types, sizes.accelerationStructureSize,
-                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, &unused, &input[2],
-                    &input_memory[2]) ||
-        !make_input(device, gdpa, types, sizes.buildScratchSize + 256,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch_at, &input[3], &input_memory[3]))
-        return fail("BVH test: could not make the build buffers");
-    VkAccelerationStructureCreateInfoKHR aci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-    aci.buffer = input[2];
-    aci.size = sizes.accelerationStructureSize;
-    aci.type = build.type;
-    OK(vkCreateAccelerationStructureKHR(device, &aci, nullptr, &build.dstAccelerationStructure));
-    build.scratchData.deviceAddress = (scratch_at + 255) & ~VkDeviceAddress(255);
-    VkAccelerationStructureBuildRangeInfoKHR range{triangles, 0, 0, 0};
-    const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range;
+    VkAccelerationStructureKHR objects[3];  // two objects, then the scene
+    VkAccelerationStructureGeometryKHR geometry[3];
+    VkAccelerationStructureBuildGeometryInfoKHR builds[3];
+    VkAccelerationStructureBuildRangeInfoKHR range[3] = {
+        {half, 0, 0, 0}, {triangles - half, 0, 0, 0}, {2, 0, 0, 0}};
+    for (int i = 0; i < 3; i++) {
+        geometry[i] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        if (i < 2) {
+            geometry[i].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            auto &mesh = geometry[i].geometry.triangles;
+            mesh.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            mesh.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            mesh.vertexData.deviceAddress = vertex_at + i * half * 36;
+            mesh.vertexStride = 12;
+            mesh.maxVertex = range[i].primitiveCount * 3 - 1;
+            mesh.indexType = VK_INDEX_TYPE_UINT32;
+            mesh.indexData.deviceAddress = index_at + i * half * 12;
+        } else {
+            geometry[i].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            auto &list = geometry[i].geometry.instances;
+            list.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+            list.data.deviceAddress = instance_at;
+        }
+        builds[i] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        builds[i].type = i < 2 ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+                               : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        builds[i].geometryCount = 1;
+        builds[i].pGeometries = &geometry[i];
+        VkAccelerationStructureBuildSizesInfoKHR sizes{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        vkGetAccelerationStructureBuildSizesKHR(
+            device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &builds[i],
+            &range[i].primitiveCount, &sizes);
+        VkDeviceAddress scratch_at;
+        if (!input(sizes.accelerationStructureSize,
+                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, &unused))
+            return fail("BVH test: could not make the build buffers");
+        VkAccelerationStructureCreateInfoKHR aci{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        aci.buffer = buffers.back();
+        aci.size = sizes.accelerationStructureSize;
+        aci.type = builds[i].type;
+        OK(vkCreateAccelerationStructureKHR(device, &aci, nullptr, &objects[i]));
+        if (!input(sizes.buildScratchSize + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch_at))
+            return fail("BVH test: could not make the build buffers");
+        builds[i].dstAccelerationStructure = objects[i];
+        builds[i].scratchData.deviceAddress = (scratch_at + 255) & ~VkDeviceAddress(255);
+    }
+    // Object 1 is mirrored. Object 2 is turned a quarter and moved.
+    const VkTransformMatrixKHR place[2] = {{{{-1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
+                                           {{{0, -1, 0, 0.5f}, {1, 0, 0, 0.25f}, {0, 0, 1, 0}}}};
+    for (int i = 0; i < 2; i++) {
+        VkAccelerationStructureDeviceAddressInfoKHR where{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        where.accelerationStructure = objects[i];
+        object_list[i] = {};
+        object_list[i].transform = place[i];
+        object_list[i].mask = 0xff;
+        object_list[i].accelerationStructureReference =
+            vkGetAccelerationStructureDeviceAddressKHR(device, &where);
+    }
+    VkMemoryBarrier built{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    built.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    built.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     OK(vkBeginCommandBuffer(cmd, &begin));
-    vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, &ranges);
+    for (int i = 0; i < 3; i++) {
+        const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range[i];
+        vkCmdBuildAccelerationStructuresKHR(cmd, 1, &builds[i], &ranges);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &built, 0, nullptr, 0, nullptr);
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
     vkCmdDispatch(cmd, 4, 1, 1);
@@ -242,31 +294,39 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
-    OK(vkQueueWaitIdle(queue));
-
-    int right = 0, hits = 0;
-    for (int i = 0; i < 256; i++) {
-        float t, u, v;
-        const bool hit = expected(i, &t, &u, &v);
-        const float *r = data + i * 4;
-        if (!hit) t = u = v = 0;
-        right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&
-                 std::fabs(r[1] - u) < 0.001f && std::fabs(r[2] - v) < 0.001f;
-        hits += r[3] == 1.0f;
+    // Run twice. The second time every object has moved, as in the next frame of a game.
+    int wrong = 0;
+    for (int frame = 0; frame < 2; frame++) {
+        const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
+        for (int i = 0; i < 2; i++)
+            for (int k = 0; k < 3; k++)
+                object_list[i].transform.matrix[k][3] = place[i].matrix[k][3] + shift[k];
+        OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+        OK(vkQueueWaitIdle(queue));
+        int right = 0, hits = 0;
+        for (int i = 0; i < 256; i++) {
+            float t, u, v;
+            const bool hit = expected(i, shift, &t, &u, &v);
+            const float *r = data + i * 4;
+            if (!hit) t = u = v = 0;
+            right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&
+                     std::fabs(r[1] - u) < 0.001f && std::fabs(r[2] - v) < 0.001f;
+            hits += r[3] == 1.0f;
+        }
+        std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
+                    frame ? "after moving" : "with 2 objects", right, hits);
+        wrong += 256 - right;
     }
-    std::printf("BVH test: %d of 256 rays correct (%d hit)\n", right, hits);
 
     vkDestroyCommandPool(device, commands, nullptr);
-    vkDestroyAccelerationStructureKHR(device, build.dstAccelerationStructure, nullptr);
-    for (int i = 0; i < 4; i++) {
-        vkDestroyBuffer(device, input[i], nullptr);
-        vkFreeMemory(device, input_memory[i], nullptr);
+    for (auto object : objects) vkDestroyAccelerationStructureKHR(device, object, nullptr);
+    for (size_t i = 0; i < buffers.size(); i++) {
+        vkDestroyBuffer(device, buffers[i], nullptr);
+        vkFreeMemory(device, memories[i], nullptr);
     }
-    vkDestroyDescriptorPool(device, pool, nullptr);
     vkDestroyBuffer(device, buffer, nullptr);
     vkFreeMemory(device, memory, nullptr);
-    return right == 256 ? 0 : fail("the traced rays are wrong");
+    return wrong == 0 ? 0 : fail("the traced rays are wrong");
 #undef OK
 #undef D
 }
