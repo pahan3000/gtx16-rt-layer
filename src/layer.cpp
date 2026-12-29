@@ -383,7 +383,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     if (fake && triangle_mode() && inst.memory) {
         VkPhysicalDeviceMemoryProperties memory;
         inst.memory(gpu, &memory);
-        data.capture = capture_create(*out, gdpa, memory, logf);
+        VkPhysicalDeviceProperties about{};
+        if (inst.props) inst.props(gpu, &about);
+        data.capture = capture_create(*out, gdpa, memory, about.limits.timestampPeriod, logf);
         data.scene = capture_address(data.capture);
         if (!data.scene) logf("could not make the scene buffer: every ray misses");
     }

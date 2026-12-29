@@ -100,6 +100,15 @@ const uint32_t kMaxPlaced = 4096, kMaxObjects = 4096, kMaxKept = 262144;
 const VkDeviceSize kObjectsAt = 64, kPlacedAt = kObjectsAt + kMaxObjects * 16,
                    kStoreAt = kPlacedAt + kMaxPlaced * 16, kWorkBytes = kStoreAt + kMaxKept * 48;
 
+// GTX16_TIMES=1: what one command buffer's builds spend their time on.
+enum Part { kDriver, kKeep, kPlace, kBoxes, kParts };
+const uint32_t kStamps = 256;  // two for every timed piece
+struct Times {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    std::vector<Part> pieces;
+    uint32_t triangles = 0;  // kept by these builds
+};
+
 }  // namespace
 
 struct Capture {
@@ -113,7 +122,11 @@ struct Capture {
     FIELD(CreatePipelineLayout) FIELD(DestroyPipelineLayout) FIELD(CreateComputePipelines)
     FIELD(DestroyPipeline) FIELD(CmdDispatch) FIELD(CmdDispatchIndirect) FIELD(CmdUpdateBuffer)
     FIELD(CmdBindPipeline) FIELD(CmdPushConstants) FIELD(CmdPushConstants2KHR)
+    FIELD(CreateQueryPool) FIELD(DestroyQueryPool) FIELD(CmdResetQueryPool)
+    FIELD(CmdWriteTimestamp) FIELD(GetQueryPoolResults)
 #undef FIELD
+    std::unordered_map<VkCommandBuffer, Times> times;
+    float tick = 0;  // nanoseconds per timestamp
     VkPipeline builder = VK_NULL_HANDLE;  // builds on the GPU; only with GTX16_GPU_BUILD=1
     VkPipelineLayout builder_layout = VK_NULL_HANDLE;
     std::unordered_map<VkCommandBuffer, Bound> bound;
@@ -470,6 +483,51 @@ bool room(const Capture &c, uint32_t count, uint32_t &first) {
     return count <= kMaxKept - first;
 }
 
+// Starts timing a piece of work. Null if we do not time, or there is no room.
+Times *time_start(Capture &c, VkCommandBuffer cmd, Part part) {
+    const char *on = std::getenv("GTX16_TIMES");
+    if (!c.builder || !on || *on != '1') return nullptr;
+    Times &t = c.times[cmd];
+    if (!t.pool) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = kStamps;
+        if (c.CreateQueryPool(c.device, &info, nullptr, &t.pool) != VK_SUCCESS) return nullptr;
+    }
+    if (t.pieces.empty()) c.CmdResetQueryPool(cmd, t.pool, 0, kStamps);
+    if (t.pieces.size() >= kStamps / 2) return nullptr;
+    c.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.pool,
+                        (uint32_t)t.pieces.size() * 2);
+    t.pieces.push_back(part);
+    return &t;
+}
+
+void time_end(Capture &c, VkCommandBuffer cmd, Times *t) {
+    if (t)
+        c.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t->pool,
+                            (uint32_t)t->pieces.size() * 2 - 1);
+}
+
+// Writes the times of the last run of each command buffer to the log.
+void report_times(Capture &c) {
+    for (const auto &entry : c.times) {
+        const Times &t = entry.second;
+        const uint32_t count = (uint32_t)t.pieces.size() * 2;
+        std::vector<uint64_t> at(count);
+        if (count && c.GetQueryPoolResults(c.device, t.pool, 0, count, count * 8, at.data(), 8,
+                                           VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            double ms[kParts] = {};
+            for (uint32_t i = 0; i < count; i += 2)
+                ms[t.pieces[i / 2]] += double(at[i + 1] - at[i]) * c.tick / 1e6;
+            c.log("build times for %u triangles: driver %.2f ms, copy %.2f ms, place %.2f ms, "
+                  "boxes %.2f ms",
+                  t.triangles, ms[kDriver], ms[kKeep], ms[kPlace], ms[kBoxes]);
+        }
+        c.DestroyQueryPool(c.device, t.pool, nullptr);
+    }
+    c.times.clear();
+}
+
 // One step of the GPU work, and the wait for what it wrote.
 void step(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t number, uint32_t items,
           VkDeviceSize indirect = 0) {
@@ -526,6 +584,8 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
     full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    Times *timed = time_start(c, cmd, kKeep);
+    if (timed) timed->triangles += total;
     c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.builder);
     BuildPush push{};
     push.work = c.work;
@@ -547,6 +607,7 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
         step(c, cmd, push, 0, push.count);
         push.to += push.count;
     }
+    time_end(c, cmd, timed);
     restore(c, cmd);
 }
 
@@ -585,12 +646,16 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     push.instances = build.instances;
     push.count = build.count;
     push.objects = (uint32_t)objects.size();
+    Times *timed = time_start(c, cmd, kPlace);
     step(c, cmd, push, 1, build.count);  // which object is each
     step(c, cmd, push, 2, 1);            // where its triangles go
     step(c, cmd, push, 3, 0, 0);         // place the triangles
+    time_end(c, cmd, timed);
+    timed = time_start(c, cmd, kBoxes);
     step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
     // 65536 triangles (the most here) halve 14 times down to a leaf of 4.
     for (int level = 0; level < 14; level++) step(c, cmd, push, 5, 0, 16);
+    time_end(c, cmd, timed);
     restore(c, cmd);
     if (++c.gpu_builds <= 10)
         c.log("scene built on the GPU: %u placed objects, %u kept objects", build.count,
@@ -766,6 +831,11 @@ HOOK(VkResult, BeginCommandBuffer)(VkCommandBuffer cmd, const VkCommandBufferBeg
         std::lock_guard<std::mutex> guard(c.lock);
         c.builds.erase(cmd);
         c.bound.erase(cmd);
+        auto timed = c.times.find(cmd);
+        if (timed != c.times.end()) {
+            timed->second.pieces.clear();
+            timed->second.triangles = 0;
+        }
     }
     return c.BeginCommandBuffer(cmd, info);
 }
@@ -855,7 +925,14 @@ HOOK(void, CmdBuildAccelerationStructuresKHR)(
         stage(c, cmd, build);
         c.builds[cmd].push_back(std::move(build));
     }
+    Times *timed;
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        timed = time_start(c, cmd, kDriver);
+    }
     c.CmdBuildAccelerationStructuresKHR(cmd, count, infos, ranges);
+    std::lock_guard<std::mutex> guard(c.lock);
+    time_end(c, cmd, timed);
 }
 HOOK(VkResult, QueueSubmit)(VkQueue queue, uint32_t count, const VkSubmitInfo *submits,
                             VkFence fence) {
@@ -898,11 +975,12 @@ PFN_vkVoidFunction capture_hook(const char *name) {
 }
 
 Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
-                        const VkPhysicalDeviceMemoryProperties &memory, LogFn log) {
+                        const VkPhysicalDeviceMemoryProperties &memory, float tick, LogFn log) {
     auto *c = new Capture;
     c->device = device;
     c->log = log;
     c->types = memory;
+    c->tick = tick;
 #define LOAD(n) c->n = (PFN_vk##n)gdpa(device, "vk" #n);
     CALLS(LOAD)
     LOAD(GetBufferMemoryRequirements) LOAD(CmdCopyBuffer) LOAD(CmdPipelineBarrier)
@@ -910,6 +988,8 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     LOAD(CreatePipelineLayout) LOAD(DestroyPipelineLayout) LOAD(CreateComputePipelines)
     LOAD(DestroyPipeline) LOAD(CmdDispatch) LOAD(CmdDispatchIndirect) LOAD(CmdUpdateBuffer)
     LOAD(CmdBindPipeline) LOAD(CmdPushConstants) LOAD(CmdPushConstants2KHR)
+    LOAD(CreateQueryPool) LOAD(DestroyQueryPool) LOAD(CmdResetQueryPool)
+    LOAD(CmdWriteTimestamp) LOAD(GetQueryPoolResults)
 #undef LOAD
     if (!c->CmdPushConstants2KHR)
         c->CmdPushConstants2KHR = (PFN_vkCmdPushConstants2KHR)gdpa(device, "vkCmdPushConstants2");
@@ -1031,6 +1111,7 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 
 void capture_destroy(Capture *c) {
     if (!c) return;
+    report_times(*c);
     c->builds.clear();  // frees the copies
     if (c->work_buffer) c->DestroyBuffer(c->device, c->work_buffer, nullptr);
     if (c->work_memory) c->FreeMemory(c->device, c->work_memory, nullptr);

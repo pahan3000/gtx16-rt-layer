@@ -9,7 +9,7 @@ using LogFn = void (*)(const char *, ...);
 
 // Makes the buffer that the shader reads. capture_address is 0 if that failed.
 Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
-                        const VkPhysicalDeviceMemoryProperties &memory, LogFn log);
+                        const VkPhysicalDeviceMemoryProperties &memory, float tick, LogFn log);
 void capture_destroy(Capture *capture);
 uint64_t capture_address(const Capture *capture);  // where the shader finds the BVH
 // Our version of a device function, or null if we do not watch it.

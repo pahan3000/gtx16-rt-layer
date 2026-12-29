@@ -19,15 +19,19 @@ if defined ADMIN reg add "%KEY%" /v "%~dp0gtx16_layer.json" /t REG_DWORD /d 0 /f
 gtx16_test.exe > logs\gtx16_test.txt 2>&1
 rem Once more, with the search tree built on the graphics card.
 set "GTX16_GPU_BUILD=1"
+rem And log how long each part of the build takes.
+set "GTX16_TIMES=1"
 set "GTX16_LOG=%~dp0logs\gtx16_layer_gpu.log"
 del logs\gtx16_layer_gpu.log 2>nul
 gtx16_test.exe > logs\gtx16_test_gpu.txt 2>&1
 set "GTX16_GPU_BUILD="
+set "GTX16_TIMES="
 if defined ADMIN reg delete "%KEY%" /v "%~dp0gtx16_layer.json" /f >nul
 type logs\gtx16_test.txt
 echo.
 echo Built on the graphics card:
 type logs\gtx16_test_gpu.txt
+findstr /c:"build times" logs\gtx16_layer_gpu.log
 echo.
 if exist logs\gtx16_layer.log (type logs\gtx16_layer.log) else (echo No layer log was written.)
 echo.
