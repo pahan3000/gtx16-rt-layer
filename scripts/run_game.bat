@@ -26,14 +26,26 @@ if (-not (Test-Path -LiteralPath $game -PathType Leaf)) { Stop-Run "file not fou
 $game = (Get-Item -LiteralPath $game).FullName
 $dir = Split-Path -Parent $game
 
-# Never start a game that has anti-cheat. Unreal games keep the .exe 3 folders deep.
+# Anti-cheat is never bypassed. Unreal games keep the .exe 3 folders deep.
 $top = $dir
 if ((Split-Path -Leaf (Split-Path -Parent $dir)) -eq 'Binaries') {
     $top = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $dir))
 }
-$bad = Get-ChildItem -LiteralPath $top -Recurse -Depth 4 -Force -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match 'EasyAntiCheat|BattlEye|^BEService|start_protected_game' } | Select-Object -First 1
-if ($bad) { Stop-Run "this game has anti-cheat ($($bad.Name)). It will not be started." }
+$found = @(Get-ChildItem -LiteralPath $top -Recurse -Depth 4 -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match 'EasyAntiCheat|BattlEye|^BEService|start_protected_game' })
+$bad = $found | Where-Object { $_.Name -match 'BattlEye|^BEService' } | Select-Object -First 1
+if ($bad) { Stop-Run "this game has BattlEye ($($bad.Name)). It will not be started." }
+
+# Easy Anti-Cheat: only for games that can officially be played without it, and only while it is not running.
+$eac = $found.Count -gt 0
+function Find-Eac { Get-Process | Where-Object { $_.ProcessName -match '^(EasyAntiCheat|start_protected_game)' } | Select-Object -First 1 }
+if ($eac) {
+    if ((Split-Path -Leaf $game) -match 'EasyAntiCheat|start_protected_game') { Stop-Run "that file starts Easy Anti-Cheat. Pick the game's own .exe." }
+    if (Find-Eac) { Stop-Run 'Easy Anti-Cheat is running. Close that game first.' }
+    Write-Host 'This game has Easy Anti-Cheat. Go on ONLY if its maker lets you play offline without it.'
+    Write-Host 'An offline campaign alone does not mean that. A wrong guess can get your account banned.'
+    if ((Read-Host 'Type YES to go on') -ne 'YES') { Stop-Run 'not confirmed' }
+}
 
 # Undo our files in the game folder. Also repairs a run that was closed too early.
 function Restore-Game {
@@ -87,7 +99,21 @@ try {
     $start.Arguments = $options
     $start.UseShellExecute = $false
     [Diagnostics.Process]::Start($start) | Out-Null
-    Read-Host 'The game is starting. CLOSE THE GAME FIRST, then press Enter here' | Out-Null
+    $wait = 'The game is starting. CLOSE THE GAME FIRST, then press Enter here'
+    if (-not $eac) { Read-Host $wait | Out-Null }
+    else {
+        # Watch while waiting: some games restart themselves with anti-cheat.
+        Write-Host $wait
+        while (-not ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter')) {
+            if (Find-Eac) {
+                Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($game)) -ErrorAction SilentlyContinue | Stop-Process -Force
+                Write-Host 'STOPPED: Easy Anti-Cheat started, so the game was closed. This game cannot be used.'
+                Start-Sleep -Seconds 3
+                break
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    }
 } catch {
     Write-Host "PROBLEM: $_"
     Write-Host 'If it is about rights: right-click run_game.bat and choose "Run as administrator".'

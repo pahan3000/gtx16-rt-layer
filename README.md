@@ -27,7 +27,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 
 ## Limits
 
-- Offline use only. **Do not use it with games that have anti-cheat.**
+- Offline use only. **Do not use it while anti-cheat is running.**
   Nothing here bypasses anti-cheat and nothing will.
 - Gears of War: E-Day was the first idea, but it uses Easy Anti-Cheat,
   so it is not expected to work.
@@ -36,7 +36,10 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 ## Try a game (experimental)
 
 Expect crashes, a black screen or wrong lighting. Only offline DirectX 12 games
-**without anti-cheat** that use ray query (DXR 1.1).
+**without anti-cheat** that use ray query (DXR 1.1). The one exception is an
+Easy Anti-Cheat game whose maker officially allows offline play without it: the script asks you to
+confirm, and closes the game if Easy Anti-Cheat starts. It does not turn anti-cheat off.
+BattlEye games are never started.
 
 1. In the `out` folder, double-click **run_game.bat** and pick the game `.exe`.
    For Unreal games pick the one in `Binaries\Win64`, not the small one on top.
