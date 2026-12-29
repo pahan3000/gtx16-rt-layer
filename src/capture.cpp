@@ -588,7 +588,9 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     step(c, cmd, push, 1, build.count);  // which object is each
     step(c, cmd, push, 2, 1);            // where its triangles go
     step(c, cmd, push, 3, 0, 0);         // place the triangles
-    step(c, cmd, push, 4, 0, 16);        // the boxes around them
+    step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
+    // 65536 triangles (the most here) halve 14 times down to a leaf of 4.
+    for (int level = 0; level < 14; level++) step(c, cmd, push, 5, 0, 16);
     restore(c, cmd);
     if (++c.gpu_builds <= 10)
         c.log("scene built on the GPU: %u placed objects, %u kept objects", build.count,
@@ -936,13 +938,29 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         allocate.allocationSize = need.size;
         const VkMemoryPropertyFlags wanted =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        uint32_t &type = allocate.memoryTypeIndex;
-        while (type < memory.memoryTypeCount &&
-               !((need.memoryTypeBits >> type & 1) &&
-                 (memory.memoryTypes[type].propertyFlags & wanted) == wanted))
-            type++;
+        auto find = [&](VkMemoryPropertyFlags flags_wanted) {
+            uint32_t type = 0;
+            while (type < memory.memoryTypeCount &&
+                   !((need.memoryTypeBits >> type & 1) &&
+                     (memory.memoryTypes[type].propertyFlags & flags_wanted) == flags_wanted))
+                type++;
+            return type;
+        };
         void *p = nullptr;
-        ok = c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS &&
+        // Built on the GPU, the scene is much faster in graphics card memory. The CPU still
+        // has to see it once, so it needs memory that is both. Fall back if there is none.
+        bool allocated = false;
+        if (gpu_mode()) {
+            allocate.memoryTypeIndex = find(wanted | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            allocated = allocate.memoryTypeIndex < memory.memoryTypeCount &&
+                        c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS;
+            if (allocated) c->log("scene is in graphics card memory");
+        }
+        if (!allocated) {
+            allocate.memoryTypeIndex = find(wanted);
+            allocated = c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS;
+        }
+        ok = allocated &&
              c->BindBufferMemory(device, c->scene_buffer, c->scene_memory, 0) == VK_SUCCESS &&
              c->MapMemory(device, c->scene_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS;
         if (ok) {

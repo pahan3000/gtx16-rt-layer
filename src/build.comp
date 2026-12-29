@@ -145,15 +145,32 @@ void make_node(uint me) {
     Vectors scene = Vectors(push.scene);
     uint corners = 1u + nodes * 2u;
     vec3 lo = vec3(1e30), hi = vec3(-1e30);
+    bool leaf = count <= kLeaf;
+    if (!leaf) {  // filled in later from its two children, by merge_node
+        scene.v[1u + me * 2u] = vec4(lo, float(me + 1u + nodes_of(count / 2u)));
+        scene.v[2u + me * 2u] = vec4(hi, 0.0);
+        return;
+    }
     for (uint i = corners + first * 3u; i < corners + (first + count) * 3u; i++) {
         lo = min(lo, scene.v[i].xyz);
         hi = max(hi, scene.v[i].xyz);
     }
     vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
-    bool leaf = count <= kLeaf;
-    float a = float(leaf ? first : me + 1u + nodes_of(count / 2u));  // as in capture.cpp
-    scene.v[1u + me * 2u] = vec4(lo - extra, a);
-    scene.v[2u + me * 2u] = vec4(hi + extra, leaf ? float(count) : 0.0);
+    scene.v[1u + me * 2u] = vec4(lo - extra, float(first));  // as in capture.cpp
+    scene.v[2u + me * 2u] = vec4(hi + extra, float(count));
+}
+
+// The box around two children. Run once per level of the tree, so boxes move up to the top.
+void merge_node(uint me) {
+    if (me >= Records(push.work).v[1].w) return;
+    Vectors scene = Vectors(push.scene);
+    vec4 low = scene.v[1u + me * 2u];
+    if (scene.v[2u + me * 2u].w != 0.0) return;  // a leaf
+    uint left = me + 1u, right = uint(low.w);
+    scene.v[1u + me * 2u] =
+        vec4(min(scene.v[1u + left * 2u].xyz, scene.v[1u + right * 2u].xyz), low.w);
+    scene.v[2u + me * 2u] =
+        vec4(max(scene.v[2u + left * 2u].xyz, scene.v[2u + right * 2u].xyz), 0.0);
 }
 
 void main() {
@@ -162,5 +179,6 @@ void main() {
     else if (push.step == 1u) { if (me < push.count) find_object(me); }
     else if (push.step == 2u) { if (me == 0u) count_all(); }
     else if (push.step == 3u) place_triangle(me);
-    else make_node(me);
+    else if (push.step == 4u) make_node(me);
+    else merge_node(me);
 }
