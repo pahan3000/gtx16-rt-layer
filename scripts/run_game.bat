@@ -26,14 +26,14 @@ if (-not (Test-Path -LiteralPath $game -PathType Leaf)) { Stop-Run "file not fou
 $game = (Get-Item -LiteralPath $game).FullName
 $dir = Split-Path -Parent $game
 
-# Never start a game that has anti-cheat. Unreal games keep the .exe 3 folders deep.
+# Never start a game that has BattlEye. Unreal games keep the .exe 3 folders deep.
 $top = $dir
 if ((Split-Path -Leaf (Split-Path -Parent $dir)) -eq 'Binaries') {
     $top = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $dir))
 }
 $bad = Get-ChildItem -LiteralPath $top -Recurse -Depth 4 -Force -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match 'EasyAntiCheat|BattlEye|^BEService|start_protected_game' } | Select-Object -First 1
-if ($bad) { Stop-Run "this game has anti-cheat ($($bad.Name)). It will not be started." }
+    Where-Object { $_.Name -match 'BattlEye|^BEService' } | Select-Object -First 1
+if ($bad) { Stop-Run "this game has BattlEye ($($bad.Name)). It will not be started." }
 
 # Undo our files in the game folder. Also repairs a run that was closed too early.
 function Restore-Game {

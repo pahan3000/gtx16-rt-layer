@@ -36,7 +36,9 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 ## Try a game (experimental)
 
 Expect crashes, a black screen or wrong lighting. Only offline DirectX 12 games
-**without anti-cheat** that use ray query (DXR 1.1).
+**without anti-cheat** that use ray query (DXR 1.1). The script only stops
+BattlEye games. It does not check for Easy Anti-Cheat, and using the layer
+there can get your account banned.
 
 1. In the `out` folder, double-click **run_game.bat** and pick the game `.exe`.
    For Unreal games pick the one in `Binaries\Win64`, not the small one on top.
