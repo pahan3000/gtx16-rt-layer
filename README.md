@@ -33,6 +33,11 @@ Needs Git and the Visual Studio C++ build tools (`build.bat` shows the install
 command if they are missing). Double-click **build.bat**. The files to test are
 then in the `out` folder. You can use that instead of the GitHub download.
 
+### Build automatically after a patch
+
+Double-click **auto_build_on.bat** once. After that, `git am` in the same folder
+runs `build.bat` by itself. To turn it off, delete `.git\hooks\post-applypatch`.
+
 ## Test (Windows)
 
 1. On GitHub open **Actions**, click the newest green run, and download

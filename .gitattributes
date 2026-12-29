@@ -1,1 +1,2 @@
 *.bat text eol=crlf
+scripts/post-applypatch text eol=lf
