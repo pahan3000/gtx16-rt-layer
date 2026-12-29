@@ -19,7 +19,7 @@ layout(push_constant) uniform Push {
     uint count, stride, indexBytes, first, step, to, objects;
 } push;
 
-const uint kObjects = 128u, kPlaced = kObjects + 4096u * 16u, kStore = kPlaced + 4096u * 16u;
+const uint kObjects = 128u, kPlaced = kObjects + 16384u * 16u, kStore = kPlaced + 65536u * 16u;
 const uint kSortAt = kStore + 1048576u * 48u;  // (key, triangle) for every triangle of the scene
 const uint kMaxScene = 1048576u, kLeaf = 4u;  // as in capture.cpp
 

@@ -106,7 +106,7 @@ struct Kept {  // where an object's triangles are in the work buffer
     uint32_t first, count;
 };
 // The GPU build: at most this many placed objects, objects, and triangles kept of all objects.
-const uint32_t kMaxPlaced = 4096, kMaxObjects = 4096, kMaxKept = kMaxTriangles;
+const uint32_t kMaxPlaced = kMaxMatrices, kMaxObjects = 16384, kMaxKept = kMaxTriangles;
 // The work buffer: sizes of later steps, objects, placed objects, kept triangles.
 const VkDeviceSize kObjectsAt = 128, kPlacedAt = kObjectsAt + kMaxObjects * 16,
                    kStoreAt = kPlacedAt + kMaxPlaced * 16, kSortAt = kStoreAt + kMaxKept * 48,
@@ -716,8 +716,8 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
 // Records the GPU work that places the objects and builds the tree over all their triangles.
 void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     if (build.pointers || build.count > kMaxPlaced) {
-        c.log("GPU scene not built: %s", build.pointers ? "this kind of list is not supported yet"
-                                                        : "too many placed objects");
+        if (build.pointers) c.log("GPU scene not built: this kind of list is not supported yet");
+        else c.log("GPU scene not built: too many placed objects (%u)", build.count);
         return;
     }
     struct Object {
@@ -736,9 +736,9 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    if (!objects.empty())  // at most 65536 bytes, which is Vulkan's limit
-        c.CmdUpdateBuffer(cmd, c.work_buffer, kObjectsAt, objects.size() * sizeof(Object),
-                          objects.data());
+    for (size_t i = 0; i < objects.size(); i += 4096)  // 65536 bytes a time, Vulkan's limit
+        c.CmdUpdateBuffer(cmd, c.work_buffer, kObjectsAt + i * sizeof(Object),
+                          std::min<size_t>(objects.size() - i, 4096) * sizeof(Object), &objects[i]);
     full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.builder);

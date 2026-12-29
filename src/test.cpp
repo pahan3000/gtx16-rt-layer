@@ -160,10 +160,11 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     const VkBufferUsageFlags source =
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     VkDeviceAddress vertex_at, index_at, instance_at, unused;
+    const uint32_t kListed = 20000;  // two real objects; the rest are switched off, as in a game
     float *vertex = (float *)input(triangles * 9 * 4, source, &vertex_at);
     uint32_t *index = (uint32_t *)input(triangles * 3 * 4, source, &index_at);
     auto *object_list = (VkAccelerationStructureInstanceKHR *)input(
-        2 * sizeof(VkAccelerationStructureInstanceKHR), source, &instance_at);
+        kListed * sizeof(VkAccelerationStructureInstanceKHR), source, &instance_at);
     if (!vertex || !index || !object_list) return fail("BVH test: could not make the input buffers");
     for (uint32_t i = 0; i < triangles * 3; i++) {
         const float *p = kScene[i / 3] + (i % 3) * 3;
@@ -184,7 +185,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     const uint32_t cut = 40;  // triangles in the first geometry of object 2
     VkAccelerationStructureBuildGeometryInfoKHR builds[3];
     VkAccelerationStructureBuildRangeInfoKHR range[4] = {
-        {half, 0, 0, 0}, {cut, 0, 0, 0}, {triangles - half - cut, cut * 12, 0, 0}, {2, 0, 0, 0}};
+        {half, 0, 0, 0}, {cut, 0, 0, 0}, {triangles - half - cut, cut * 12, 0, 0}, {kListed, 0, 0, 0}};
     const int object_of[4] = {0, 1, 1, 2};
     for (int g = 0; g < 4; g++) {
         const int i = object_of[g];
@@ -235,6 +236,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         builds[i].dstAccelerationStructure = objects[i];
         builds[i].scratchData.deviceAddress = (scratch_at + 255) & ~VkDeviceAddress(255);
     }
+    std::memset(object_list, 0, kListed * sizeof(*object_list));
     // Object 1 is mirrored. Object 2 is turned a quarter and moved.
     const VkTransformMatrixKHR place[2] = {{{{-1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
                                            {{{0, -1, 0, 0.5f}, {1, 0, 0, 0.25f}, {0, 0, 1, 0}}}};
