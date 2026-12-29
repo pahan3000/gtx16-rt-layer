@@ -18,7 +18,9 @@ enum : uint32_t {
     OpTraceRay = 4445, OpTypeAccelerationStructure = 5341,
     OpTypeRayQuery = 4472, OpInitialize = 4473, OpTerminate = 4474, OpGenerate = 4475,
     OpConfirm = 4476, OpProceed = 4477, OpGetType = 4479, OpGetVertexPositions = 5340,
-    OpGetFirst = 6016, OpGetT = 6018, OpGetBarycentrics = 6024, OpGetLast = 6032,
+    OpGetFirst = 6016, OpGetT = 6018,
+    OpGetCustomIndex = 6019, OpGetInstanceId = 6020, OpGetShaderOffset = 6021,
+    OpGetGeometry = 6022, OpGetPrimitive = 6023, OpGetBarycentrics = 6024, OpGetLast = 6032,
     CapRayQuery = 4472, CapRayTracing = 4479, CapRayQueryPositionFetch = 5391,
 };
 
@@ -163,7 +165,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     Words head(code, code + 5), hoisted, rest, constants, body;
     std::unordered_map<uint32_t, uint32_t> zero_of;  // type id -> "all zero" constant id
     std::set<uint32_t> dropped;
-    uint32_t query_type = 0, vars[4] = {};
+    uint32_t query_type = 0, vars[6] = {};
     bool in_functions = false, extension_added = false, import_added = false, types_started = false;
     bool need_vars = false;
 
@@ -211,7 +213,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         } else if (op == OpTypeRayQuery && count == 2) {
             query_type = w[1];
             if (triangle)
-                emit(to, OpTypeStruct, {w[1], vec4_type});
+                emit(to, OpTypeStruct, {w[1], vec4_type, vec4_type, vec4_type});  // as trace.comp gives
             else
                 emit(to, OpTypeStruct, {w[1]});  // an empty struct keeps variables valid
         } else if (op == OpFunction) {
@@ -219,7 +221,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             keep();
         } else if (op == OpLabel && need_vars) {
             keep();
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < 6; k++) {
                 vars[k] = bound++;
                 emit(to, OpVariable, {lib_base + kLibParams[k], vars[k], 7 /* Function */});
             }
@@ -232,8 +234,11 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                 for (int k = 0; k < 4; k++) emit(to, OpStore, {vars[k], args[k]});
                 const uint32_t hit = bound++, state = bound++;
                 emit(to, OpFunctionCall, {vec4_type, hit, lib_base + kLibFunction, vars[0], vars[1],
-                                          vars[2], vars[3]});
-                emit(to, OpCompositeConstruct, {query_type, state, hit});
+                                          vars[2], vars[3], vars[4], vars[5]});
+                const uint32_t ids = bound++, more = bound++;
+                emit(to, OpLoad, {vec4_type, ids, vars[4]});
+                emit(to, OpLoad, {vec4_type, more, vars[5]});
+                emit(to, OpCompositeConstruct, {query_type, state, hit, ids, more});
                 emit(to, OpStore, {w[1], state});
             }
         } else if (op == OpInitialize || op == OpTerminate || op == OpGenerate || op == OpConfirm) {
@@ -241,12 +246,24 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         } else if (is_getter(op) && count >= 4) {
             const uint32_t type = w[1], id = w[2];
             const bool committed = count >= 5 && numbers.count(w[4]) && numbers[w[4]] == 1;
-            if (triangle && committed &&
-                (op == OpGetType || op == OpGetT || op == OpGetBarycentrics)) {
+            // Where in the state the value is: {which vec4, which part}.
+            uint32_t member = 0, part_of = 0;
+            bool known = true;
+            switch (op) {
+            case OpGetType: part_of = 3; break;
+            case OpGetT: case OpGetBarycentrics: break;
+            case OpGetPrimitive: member = 1; part_of = 0; break;
+            case OpGetInstanceId: member = 1; part_of = 1; break;
+            case OpGetCustomIndex: member = 1; part_of = 2; break;
+            case OpGetShaderOffset: member = 1; part_of = 3; break;
+            case OpGetGeometry: member = 2; break;
+            default: known = false;
+            }
+            if (triangle && committed && known) {
                 const uint32_t state = bound++;
                 emit(to, OpLoad, {query_type, state, w[3]});
                 auto part = [&](uint32_t result, uint32_t index) {
-                    emit(to, OpCompositeExtract, {float_type, result, state, 0, index});
+                    emit(to, OpCompositeExtract, {float_type, result, state, member, index});
                 };
                 if (op == OpGetT) {
                     part(id, 0);
@@ -255,10 +272,10 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                     part(u, 1);
                     part(v, 2);
                     emit(to, OpCompositeConstruct, {type, id, u, v});
-                } else {
-                    const uint32_t kind = bound++;
-                    part(kind, 3);
-                    emit(to, int_signed[type] ? OpConvertFToS : OpConvertFToU, {type, id, kind});
+                } else {  // a whole number, kept as a float
+                    const uint32_t number = bound++;
+                    part(number, part_of);
+                    emit(to, int_signed[type] ? OpConvertFToS : OpConvertFToU, {type, id, number});
                 }
             } else {
                 uint32_t &zero = zero_of[type];

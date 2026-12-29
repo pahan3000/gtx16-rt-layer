@@ -5,13 +5,15 @@
 
 // The right answer for ray number i, worked out here on the CPU by testing every triangle.
 // Ray i starts at (x,y,-1) and goes forward.
-static bool expected(int i, const float *shift, float *t, float *u, float *v) {
+static bool expected(int i, const float *shift, float *t, float *u, float *v, int *which) {
     // Moving the whole scene is the same as moving the ray the other way.
     const double o[3] = {(i % 16 + 0.37f) / 8.0f - 1.0f - shift[0],
                          (i / 16 + 0.53f) / 8.0f - 1.0f - shift[1], -1.0 - shift[2]};
     bool hit = false;
     double best = 100.0;
+    int number = -1;
     for (const auto &tri : kScene) {
+        number++;
         // The test places its objects so that the scene is mirrored (x is negated).
         const double ax = -tri[0], ay = tri[1], az = tri[2];
         const double e1x = -tri[3] - ax, e1y = tri[4] - ay, e1z = tri[5] - az;
@@ -29,6 +31,7 @@ static bool expected(int i, const float *shift, float *t, float *u, float *v) {
         *u = (float)bu;
         *v = (float)bv;
         hit = true;
+        *which = number;
     }
     return hit;
 }

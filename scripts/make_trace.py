@@ -67,5 +67,5 @@ with open(os.path.join(root, "src/trace_lib.h"), "w", newline="\n") as f:
     f.write("static const uint32_t kLibBound = %d;\n" % words[3])
     f.write("static const uint32_t kLibExt = %d;\n" % ext)
     f.write("static const uint32_t kLibFunction = %d;\n" % function)
-    f.write("static const uint32_t kLibParams[4] = {%s};\n\n" % ", ".join(map(str, params)))
+    f.write("static const uint32_t kLibParams[6] = {%s};\n\n" % ", ".join(map(str, params)))
     f.write(table("kLibNotes", notes) + "\n" + table("kLibGlobals", globals_) + "\n" + table("kLibBody", body))

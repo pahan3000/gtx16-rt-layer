@@ -26,8 +26,8 @@ namespace {
 
 const uint32_t kMaxTriangles = 1 << 20, kLeaf = 4;  // as in build.comp and sort.comp
 const VkDeviceSize kMaxCopy = 64 << 20;  // most bytes copied for one build
-// Header, at most one node per triangle (2 vec4 each), three corners per triangle.
-const VkDeviceSize kSceneBytes = (1 + VkDeviceSize(kMaxTriangles) * 5) * 16;
+// Header, at most one node per triangle (2 vec4 each), 4 vec4 per triangle (see trace.comp).
+const VkDeviceSize kSceneBytes = (1 + VkDeviceSize(kMaxTriangles) * 6) * 16;
 
 struct Buffer {
     VkDeviceSize size = 0, offset = 0;
@@ -45,6 +45,8 @@ struct Geometry {
 };
 struct Triangle {
     float p[3][3];
+    uint32_t primitive, geometry;  // what the program calls this triangle
+    uint32_t object, custom, offset;  // of the placed object; filled in for the scene
 };
 using Mesh = std::shared_ptr<const std::vector<Triangle>>;  // the triangles of one object
 // The GPU copies what the CPU cannot see into one of these, for one build.
@@ -204,7 +206,7 @@ bool read(Capture &c, VkDeviceAddress from, VkDeviceSize bytes, std::vector<char
 
 // Moves a triangle by a 3x4 matrix (rotation, size and position).
 Triangle moved(const Triangle &t, const float (&m)[3][4]) {
-    Triangle out;
+    Triangle out = t;
     for (int p = 0; p < 3; p++)
         for (int k = 0; k < 3; k++)
             out.p[p][k] = m[k][0] * t.p[p][0] + m[k][1] * t.p[p][1] + m[k][2] * t.p[p][2] + m[k][3];
@@ -213,7 +215,8 @@ Triangle moved(const Triangle &t, const float (&m)[3][4]) {
 
 // Returns null when fine, else why the triangles cannot be read.
 const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle> &out) {
-    for (const Geometry &g : build.geometry) {
+    for (uint32_t number = 0; number < build.geometry.size(); number++) {
+        const Geometry &g = build.geometry[number];
         const auto &d = g.data;
         const uint32_t count = g.range.primitiveCount;
         if (!count) continue;
@@ -253,7 +256,9 @@ const char *read_triangles(Capture &c, const Build &build, std::vector<Triangle>
                   (high - low) * d.vertexStride + 12, raw, build.staged.get()))
             return "the CPU cannot read the vertex data";
         for (uint32_t i = 0; i < count; i++) {
-            Triangle t;
+            Triangle t{};
+            t.primitive = i;
+            t.geometry = number;
             for (int k = 0; k < 3; k++)
                 std::memcpy(t.p[k], raw.data() + (index[i * 3 + k] - low) * d.vertexStride, 12);
             bool real = true;  // Vulkan uses NaN to switch a triangle off
@@ -349,15 +354,26 @@ void update_scene(Capture &c, const Build &build) {
             c.log("scene not updated: too many triangles");
             return;
         }
-        for (const Triangle &t : *mesh->second)
+        for (const Triangle &t : *mesh->second) {
             tris.push_back(moved(t, instance.transform.matrix));
+            tris.back().object = i;
+            tris.back().custom = instance.instanceCustomIndex;
+            tris.back().offset = instance.instanceShaderBindingTableRecordOffset;
+        }
         placed++;
     }
     uint32_t used = 0;
     if (!tris.empty()) build_node(tris, 0, (uint32_t)tris.size(), c.scene + 4, used);
     float *corner = c.scene + 4 + used * 8;
-    for (const Triangle &t : tris)
-        for (int p = 0; p < 3; p++, corner += 4) std::memcpy(corner, t.p[p], 12);
+    for (const Triangle &t : tris) {
+        for (int p = 0; p < 3; p++, corner += 4) {
+            std::memcpy(corner, t.p[p], 12);
+            corner[3] = p == 0 ? (float)t.primitive : 0.0f;
+        }
+        const float rest[4] = {(float)t.object, (float)t.custom, (float)t.offset, (float)t.geometry};
+        std::memcpy(corner, rest, 16);
+        corner += 4;
+    }
     c.scene[0] = (float)used;
     if (++c.updates <= 20 || c.updates % 100 == 0)
         c.log("scene %u: %u objects, %u triangles, %u objects missing", c.updates, placed,
@@ -632,9 +648,11 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
     BuildPush push{};
     push.work = c.work;
     push.to = first;
-    for (const Geometry &g : build.geometry) {
+    for (uint32_t number = 0; number < build.geometry.size(); number++) {
+        const Geometry &g = build.geometry[number];
         const auto &d = g.data;
         if (!g.range.primitiveCount) continue;
+        push.objects = number;  // in this step: which geometry
         push.vertices = d.vertexData.deviceAddress;
         push.count = g.range.primitiveCount;
         push.stride = (uint32_t)d.vertexStride;

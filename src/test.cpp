@@ -82,7 +82,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     D(vkQueueSubmit); D(vkQueueWaitIdle);
 #define OK(call) if ((call) != VK_SUCCESS) return fail("BVH test: " #call)
 
-    const VkDeviceSize size = 256 * 4 * sizeof(float);
+    const VkDeviceSize size = 768 * 4 * sizeof(float);  // three results per ray
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -105,7 +105,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     OK(vkBindBufferMemory(device, buffer, memory, 0));
     float *data = nullptr;
     OK(vkMapMemory(device, memory, 0, size, 0, (void **)&data));
-    for (int i = 0; i < 1024; i++) data[i] = -1.0f;
+    for (int i = 0; i < 768 * 4; i++) data[i] = -1.0f;
 
     VkDescriptorPoolSize pool_size[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
                                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
@@ -180,38 +180,45 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     vkUnmapMemory(device, memories[1]);  // the layer must cope with unmapped memory too
 
     VkAccelerationStructureKHR objects[3];  // two objects, then the scene
-    VkAccelerationStructureGeometryKHR geometry[3];
+    VkAccelerationStructureGeometryKHR geometry[4];  // object 2 has two
+    const uint32_t cut = 40;  // triangles in the first geometry of object 2
     VkAccelerationStructureBuildGeometryInfoKHR builds[3];
-    VkAccelerationStructureBuildRangeInfoKHR range[3] = {
-        {half, 0, 0, 0}, {triangles - half, 0, 0, 0}, {2, 0, 0, 0}};
-    for (int i = 0; i < 3; i++) {
-        geometry[i] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    VkAccelerationStructureBuildRangeInfoKHR range[4] = {
+        {half, 0, 0, 0}, {cut, 0, 0, 0}, {triangles - half - cut, cut * 12, 0, 0}, {2, 0, 0, 0}};
+    const int object_of[4] = {0, 1, 1, 2};
+    for (int g = 0; g < 4; g++) {
+        const int i = object_of[g];
+        geometry[g] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         if (i < 2) {
-            geometry[i].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-            auto &mesh = geometry[i].geometry.triangles;
+            geometry[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            auto &mesh = geometry[g].geometry.triangles;
             mesh.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
             mesh.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
             mesh.vertexData.deviceAddress = vertex_at + i * half * 36;
             mesh.vertexStride = 12;
-            mesh.maxVertex = range[i].primitiveCount * 3 - 1;
+            mesh.maxVertex = (i ? triangles - half : half) * 3 - 1;
             mesh.indexType = VK_INDEX_TYPE_UINT32;
             mesh.indexData.deviceAddress = index_at + i * half * 12;
         } else {
-            geometry[i].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-            auto &list = geometry[i].geometry.instances;
+            geometry[g].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            auto &list = geometry[g].geometry.instances;
             list.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
             list.data.deviceAddress = instance_at;
         }
+    }
+    const int first_geometry[3] = {0, 1, 3};
+    for (int i = 0; i < 3; i++) {
         builds[i] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
         builds[i].type = i < 2 ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
                                : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-        builds[i].geometryCount = 1;
-        builds[i].pGeometries = &geometry[i];
+        builds[i].geometryCount = i == 1 ? 2 : 1;
+        builds[i].pGeometries = &geometry[first_geometry[i]];
+        uint32_t most[2] = {range[first_geometry[i]].primitiveCount, i == 1 ? range[2].primitiveCount : 0};
         VkAccelerationStructureBuildSizesInfoKHR sizes{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         vkGetAccelerationStructureBuildSizesKHR(
             device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &builds[i],
-            &range[i].primitiveCount, &sizes);
+            most, &sizes);
         VkDeviceAddress scratch_at;
         if (!input(sizes.accelerationStructureSize,
                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, &unused))
@@ -237,6 +244,8 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         object_list[i] = {};
         object_list[i].transform = place[i];
         object_list[i].mask = 0xff;
+        object_list[i].instanceCustomIndex = 100 + i * 7;  // numbers the rays must report
+        object_list[i].instanceShaderBindingTableRecordOffset = 5 + i;
         object_list[i].accelerationStructureReference =
             vkGetAccelerationStructureDeviceAddressKHR(device, &where);
     }
@@ -251,7 +260,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
     }
     for (int i = 0; i < 3; i++) {
-        const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range[i];
+        const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range[first_geometry[i]];
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &builds[i], &ranges);
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                              VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
@@ -293,10 +302,26 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         if (!together) OK(vkQueueSubmit(queue, 1, &first, VK_NULL_HANDLE));
         OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
-        int right = 0, hits = 0;
+        int right = 0, hits = 0, named = 0;
         for (int i = 0; i < 256; i++) {
             float t, u, v;
-            const bool hit = expected(i, shift, &t, &u, &v);
+            int which = 0;
+            const bool hit = expected(i, shift, &t, &u, &v, &which);
+            // Which object, geometry and triangle the program would call this one.
+            float want[5] = {0, 0, 0, 0, 0};
+            if (hit) {
+                const int object = which >= (int)half;
+                int triangle = which - object * (int)half;
+                const int part = object && triangle >= (int)cut;
+                if (part) triangle -= cut;
+                want[0] = (float)triangle;
+                want[1] = (float)object;
+                want[2] = 100.0f + object * 7;
+                want[3] = 5.0f + object;
+                want[4] = (float)part;
+            }
+            const float *ids = data + (256 + i) * 4;
+            named += !std::memcmp(ids, want, 16) && data[(512 + i) * 4] == want[4];
             const float *r = data + i * 4;
             if (!hit) t = u = v = 0;
             right += r[3] == (hit ? 1.0f : 0.0f) && std::fabs(r[0] - t) < 0.001f &&
@@ -305,7 +330,8 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         }
         std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
                     frame ? "after moving" : together ? "with 2 objects, built on the GPU" : "with 2 objects", right, hits);
-        wrong += 256 - right;
+        std::printf("  names the right triangle and object: %d of 256\n", named);
+        wrong += 256 - right + 256 - named;
     }
 
     vkDestroyCommandPool(device, commands, nullptr);

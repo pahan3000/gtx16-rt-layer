@@ -58,8 +58,10 @@ void keep_triangle(uint me) {
     Vectors store = Vectors(at(push.work, kStore));
     for (uint k = 0u; k < 3u; k++) {
         Words v = Words(at(push.vertices, index_of(me * 3u + k) * push.stride));
+        // w keeps the triangle's number and its geometry (in push.objects for this step).
+        float own = k == 0u ? float(me) : float(push.objects);
         store.v[(push.to + me) * 3u + k] =
-            vec4(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]), uintBitsToFloat(v.w[2]), 1.0);
+            vec4(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]), uintBitsToFloat(v.w[2]), own);
     }
 }
 
@@ -106,9 +108,10 @@ void count_all() {
 
 // The corners of triangle number `me` of the scene, counted object by object, where its
 // object is placed.
-void placed_corners(uint me, out vec3 moved[3]) {
+void placed_corners(uint me, out vec3 moved[3], out uint low, out vec2 own) {
     Records placed = Records(at(push.work, kPlaced));
-    uint low = 0u, high = push.count;  // the last placed object that starts at or before me
+    low = 0u;
+    uint high = push.count;  // the last placed object that starts at or before me
     while (high - low > 1u) {
         uint middle = (low + high) / 2u;
         if (placed.v[middle].z <= me) low = middle;
@@ -119,6 +122,8 @@ void placed_corners(uint me, out vec3 moved[3]) {
     Vectors store = Vectors(at(push.work, kStore));
     for (uint k = 0u; k < 3u; k++) {
         vec4 v = store.v[(p.x + me - p.z) * 3u + k];
+        if (k < 2u) own[k] = v.w;
+        v.w = 1.0;
         for (uint row = 0u; row < 3u; row++)
             moved[k][row] = dot(vec4(uintBitsToFloat(m.w[row * 4u]), uintBitsToFloat(m.w[row * 4u + 1u]),
                                      uintBitsToFloat(m.w[row * 4u + 2u]),
@@ -138,7 +143,9 @@ float unordered(uint u) {
 // Three times the middle of triangle me. False if it is switched off (not a number).
 bool middle_of(uint me, out vec3 middle) {
     vec3 c[3];
-    placed_corners(me, c);
+    uint object;
+    vec2 own;
+    placed_corners(me, c, object, own);
     middle = c[0] + c[1] + c[2];
     return !any(isnan(middle)) && !any(isinf(middle));
 }
@@ -188,10 +195,15 @@ void place_triangle(uint me) {
     Records sizes = Records(push.work);
     if (me >= sizes.v[0].w) return;
     vec3 c[3];
-    placed_corners(Pairs(at(push.work, kSortAt)).p[me].y, c);
+    uint object;
+    vec2 own;
+    placed_corners(Pairs(at(push.work, kSortAt)).p[me].y, c, object, own);
     Vectors scene = Vectors(push.scene);
     uint corners = 1u + sizes.v[1].w * 2u;
-    for (uint k = 0u; k < 3u; k++) scene.v[corners + me * 3u + k] = vec4(c[k], 0.0);
+    Words m = Words(at(push.instances, object * 64u));
+    for (uint k = 0u; k < 3u; k++) scene.v[corners + me * 4u + k] = vec4(c[k], k == 0u ? own.x : 0.0);
+    scene.v[corners + me * 4u + 3u] = vec4(float(object), float(m.w[12] & 0xffffffu),
+                                           float(m.w[13] & 0xffffffu), own.y);
 }
 
 void make_node(uint me) {
@@ -220,10 +232,11 @@ void make_node(uint me) {
         scene.v[2u + me * 2u] = vec4(hi, 0.0);
         return;
     }
-    for (uint i = corners + first * 3u; i < corners + (first + count) * 3u; i++) {
-        lo = min(lo, scene.v[i].xyz);
-        hi = max(hi, scene.v[i].xyz);
-    }
+    for (uint i = first; i < first + count; i++)
+        for (uint k = 0u; k < 3u; k++) {
+            lo = min(lo, scene.v[corners + i * 4u + k].xyz);
+            hi = max(hi, scene.v[corners + i * 4u + k].xyz);
+        }
     vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
     scene.v[1u + me * 2u] = vec4(lo - extra, float(first));  // as in capture.cpp
     scene.v[2u + me * 2u] = vec4(hi + extra, float(count));
