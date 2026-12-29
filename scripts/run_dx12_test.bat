@@ -7,7 +7,14 @@ set "GTX16_LOG=%~dp0gtx16_dx12_layer.log"
 set "VKD3D_DEBUG=info"
 set "VKD3D_LOG_FILE=%~dp0vkd3d.log"
 del gtx16_dx12_layer.log vkd3d.log 2>nul
+rem With admin rights Vulkan ignores VK_ADD_LAYER_PATH. Then list the layer in
+rem the registry while the test runs. Only programs that ask for it use it.
+set "KEY=HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers"
+set "ADMIN="
+net session >nul 2>&1 && set "ADMIN=1"
+if defined ADMIN reg add "%KEY%" /v "%~dp0gtx16_layer.json" /t REG_DWORD /d 0 /f >nul
 dx12\gtx16_dx12test.exe > gtx16_dx12test.txt 2>&1
+if defined ADMIN reg delete "%KEY%" /v "%~dp0gtx16_layer.json" /f >nul
 type gtx16_dx12test.txt
 echo.
 if exist gtx16_dx12_layer.log (findstr /c:"layer loaded" /c:"engine:" /c:"GPU:" /c:"ray" gtx16_dx12_layer.log) else (echo The layer was NOT loaded.)

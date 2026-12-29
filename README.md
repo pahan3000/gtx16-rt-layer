@@ -32,8 +32,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 1. On GitHub open **Actions**, click the newest green run, and download
    **gtx16-windows** at the bottom of the page.
 2. Unzip it into a new folder.
-3. Double-click **run_test.bat**. Do not "Run as administrator"
-   (Vulkan then ignores the layer settings).
+3. Double-click **run_test.bat**.
 4. You should see `RESULT: PASS`.
 5. Send back `gtx16_test.txt` and `gtx16_layer.log` from the same folder.
 
@@ -41,5 +40,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
    through vkd3d-proton 3.2 and our layer. Send back `gtx16_dx12test.txt`,
    `gtx16_dx12_layer.log` and `vkd3d.log`.
 
-Nothing is installed. The layer is only active for programs started by the
-`.bat` file.
+Nothing is installed. If your programs run with admin rights, the `.bat` files
+add the layer to the registry and remove it again after the test.
+ The layer is only active for programs started by the
+`.bat` files.
