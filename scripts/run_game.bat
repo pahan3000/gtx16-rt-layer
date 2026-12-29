@@ -73,7 +73,8 @@ $env:VK_ADD_LAYER_PATH = $here
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
 $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
 $env:GTX16_TRIANGLE = '1'
-$env:GTX16_GPU_BUILD = '1'
+$gpuBuild = Read-Host 'Use GPU BVH builder? (Y/n; n tests the CPU fallback)'
+$env:GTX16_GPU_BUILD = if ($gpuBuild -match '^(n|no)$') { '0' } else { '1' }
 # DXVK shows NVIDIA cards as AMD by default, and games then pick shaders this card cannot run.
 # Not done for Easy Anti-Cheat games.
 if (-not $eac) { $env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False' }
