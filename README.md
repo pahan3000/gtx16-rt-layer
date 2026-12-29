@@ -27,6 +27,12 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
   so it is not expected to work.
 - Software ray tracing will probably be slow.
 
+## Build on your own PC (Windows)
+
+Needs Git and the Visual Studio C++ build tools (`build.bat` shows the install
+command if they are missing). Double-click **build.bat**. The files to test are
+then in the `out` folder. You can use that instead of the GitHub download.
+
 ## Test (Windows)
 
 1. On GitHub open **Actions**, click the newest green run, and download
