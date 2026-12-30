@@ -54,6 +54,7 @@ struct DeviceData {
     PFN_vkGetDeviceProcAddr gdpa;
     PFN_vkDestroyDevice destroy;
     PFN_vkCreateShaderModule create_shader;
+    PFN_vkDestroyShaderModule destroy_shader;
     PFN_vkCreateComputePipelines create_compute;
     PFN_vkCreateGraphicsPipelines create_graphics;
     PFN_vkCreateRayTracingPipelinesKHR create_ray_tracing;
@@ -597,6 +598,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     data.gdpa = gdpa;
     data.destroy = (PFN_vkDestroyDevice)gdpa(*out, "vkDestroyDevice");
     data.create_shader = (PFN_vkCreateShaderModule)gdpa(*out, "vkCreateShaderModule");
+    data.destroy_shader = (PFN_vkDestroyShaderModule)gdpa(*out, "vkDestroyShaderModule");
     data.create_compute = (PFN_vkCreateComputePipelines)gdpa(*out, "vkCreateComputePipelines");
     data.create_graphics = (PFN_vkCreateGraphicsPipelines)gdpa(*out, "vkCreateGraphicsPipelines");
     data.create_ray_tracing =
@@ -713,7 +715,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
     std::vector<uint32_t> changed;
     if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, scene)) {
         if (fake && ray) logf("ray query shader #%u NOT rewritten: the driver gets it as it is", number);
-        return next(device, info, alloc, out);
+        const VkResult result = next(device, info, alloc, out);
+        if (result == VK_SUCCESS) {  // the handle may have belonged to a ray query module
+            std::lock_guard<std::mutex> guard(g_lock);
+            g_ray_code.erase(*out);
+        }
+        return result;
     }
     count_rewrite(device);
     VkShaderModuleCreateInfo copy = *info;
@@ -725,6 +732,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
         g_ray_code[*out].assign(info->pCode, info->pCode + info->codeSize / 4);
     }
     return result;
+}
+
+// The driver reuses handles: a destroyed module's code must not be taken for a new one's.
+VKAPI_ATTR void VKAPI_CALL DestroyShaderModule(VkDevice device, VkShaderModule module,
+                                               const VkAllocationCallbacks *alloc) {
+    PFN_vkDestroyShaderModule next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        next = g_devices[key(device)].destroy_shader;
+        g_ray_code.erase(module);
+    }
+    next(device, module, alloc);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceLayerProperties(uint32_t *count,
@@ -807,6 +826,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     HOOK("vkGetDeviceProcAddr", GetDeviceProcAddr);
     HOOK("vkDestroyDevice", DestroyDevice);
     HOOK("vkCreateShaderModule", CreateShaderModule);
+    HOOK("vkDestroyShaderModule", DestroyShaderModule);
     HOOK("vkGtx16Stage", Gtx16Stage);
     HOOK("vkCreateComputePipelines", CreateComputePipelines);
     if (!std::strcmp(wanted, "vkGtx16Triangle")) {
@@ -843,6 +863,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
     HOOK("vkGetDeviceProcAddr", GetDeviceProcAddr);
     HOOK("vkDestroyDevice", DestroyDevice);
     HOOK("vkCreateShaderModule", CreateShaderModule);
+    HOOK("vkDestroyShaderModule", DestroyShaderModule);
     HOOK("vkGtx16Stage", Gtx16Stage);
     if (!std::strcmp(wanted, "vkGetPhysicalDeviceFeatures2") ||
         !std::strcmp(wanted, "vkGetPhysicalDeviceFeatures2KHR"))
