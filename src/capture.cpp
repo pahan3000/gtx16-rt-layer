@@ -553,7 +553,9 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
                                scene.address};
     full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt, 16, latest);
+    // Rays whose scene we cannot tell use the last one. An empty scene must not take its place:
+    // a game can build empty scenes after the real one, and then every ray would miss.
+    if (build.count) c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt, 16, latest);
     c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt + (1 + slot) * 16, 16, entry);
     full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
