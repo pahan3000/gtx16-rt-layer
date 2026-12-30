@@ -34,6 +34,15 @@ struct Device {
     PFN_vkCmdTraceRaysIndirectKHR rays_indirect = nullptr;
     PFN_vkCmdExecuteGeneratedCommandsEXT generated = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR build = nullptr;
+    // Calls that can be the first to say the card is lost.
+    PFN_vkQueueSubmit submit = nullptr;
+    PFN_vkQueueSubmit2 submit2 = nullptr;
+    PFN_vkQueueBindSparse sparse = nullptr;
+    PFN_vkQueueWaitIdle queue_idle = nullptr;
+    PFN_vkDeviceWaitIdle device_idle = nullptr;
+    PFN_vkGetFenceStatus fence = nullptr;
+    PFN_vkGetSemaphoreCounterValue counter = nullptr;
+    bool reported = false;
 };
 
 struct Bound {
@@ -49,7 +58,8 @@ std::unordered_map<VkCommandBuffer, Bound> g_bound;
 std::vector<Crumb> g_ring;
 uint64_t g_number = 0;
 
-template <typename T> void *key(T handle) { return *reinterpret_cast<void **>(handle); }
+// A device, its queues and its command buffers all start with the same pointer.
+void *key(const void *handle) { return *static_cast<void *const *>(handle); }
 
 Device device_of(VkCommandBuffer cmd) {
     std::lock_guard<std::mutex> guard(g_lock);
@@ -130,6 +140,39 @@ VKAPI_ATTR void VKAPI_CALL CmdBuildAccelerationStructuresKHR(
     const Device d = device_of(cmd);
     mark(d, cmd, SceneBuild);
     d.build(cmd, count, infos, ranges);
+}
+
+template <typename T> Device watched(T handle) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return g_devices[key(handle)];
+}
+
+template <typename T> VkResult seen(T handle, VkResult result, const char *call) {
+    if (result == VK_ERROR_DEVICE_LOST) crumbs_lost(handle, call);
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *i, VkFence f) {
+    return seen(q, watched(q).submit(q, n, i, f), "vkQueueSubmit");
+}
+VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2 *i, VkFence f) {
+    return seen(q, watched(q).submit2(q, n, i, f), "vkQueueSubmit2");
+}
+VKAPI_ATTR VkResult VKAPI_CALL QueueBindSparse(VkQueue q, uint32_t n, const VkBindSparseInfo *i,
+                                               VkFence f) {
+    return seen(q, watched(q).sparse(q, n, i, f), "vkQueueBindSparse");
+}
+VKAPI_ATTR VkResult VKAPI_CALL QueueWaitIdle(VkQueue q) {
+    return seen(q, watched(q).queue_idle(q), "vkQueueWaitIdle");
+}
+VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice d) {
+    return seen(d, watched(d).device_idle(d), "vkDeviceWaitIdle");
+}
+VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice d, VkFence f) {
+    return seen(d, watched(d).fence(d, f), "vkGetFenceStatus");
+}
+VKAPI_ATTR VkResult VKAPI_CALL GetSemaphoreCounterValue(VkDevice d, VkSemaphore s, uint64_t *v) {
+    return seen(d, watched(d).counter(d, s, v), "vkGetSemaphoreCounterValue");
 }
 
 std::string code_name(const uint32_t *code, size_t bytes, bool ray) {
@@ -231,16 +274,32 @@ PFN_vkVoidFunction crumbs_hook(VkDevice device, const char *name, PFN_vkVoidFunc
     TRACK(CmdTraceRaysIndirectKHR, rays_indirect)
     TRACK(CmdExecuteGeneratedCommandsEXT, generated)
     TRACK(CmdBuildAccelerationStructuresKHR, build)
+    TRACK(QueueSubmit, submit)
+    TRACK(QueueSubmit2, submit2)
+    TRACK(QueueBindSparse, sparse)
+    TRACK(QueueWaitIdle, queue_idle)
+    TRACK(DeviceWaitIdle, device_idle)
+    TRACK(GetFenceStatus, fence)
+    TRACK(GetSemaphoreCounterValue, counter)
 #undef TRACK
+    if (!std::strcmp(name, "vkQueueSubmit2KHR")) {
+        d.submit2 = (PFN_vkQueueSubmit2)below;
+        return (PFN_vkVoidFunction)QueueSubmit2;
+    }
+    if (!std::strcmp(name, "vkGetSemaphoreCounterValueKHR")) {
+        d.counter = (PFN_vkGetSemaphoreCounterValue)below;
+        return (PFN_vkVoidFunction)GetSemaphoreCounterValue;
+    }
     return below;
 }
 
-void crumbs_lost(VkDevice device) {
+void crumbs_lost(const void *handle, const char *call) {
     std::lock_guard<std::mutex> guard(g_lock);
-    const auto found = g_devices.find(key(device));
-    if (found == g_devices.end()) return;
-    const Device &d = found->second;
-    d.log("crumb: ---- what the card was doing ----");
+    const auto found = g_devices.find(key(handle));
+    if (found == g_devices.end() || found->second.reported) return;  // only the first time
+    Device &d = found->second;
+    d.reported = true;
+    d.log("crumb: ---- card lost, seen in %s; what it was doing ----", call);
     for (size_t q = 0; q < d.queues.size(); q++) {
         uint32_t count = 0;
         d.get(d.queues[q], &count, nullptr);

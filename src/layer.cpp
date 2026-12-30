@@ -159,7 +159,7 @@ void check_lost(VkDevice device, const DeviceData &data, VkResult result, const 
     logf("GRAPHICS CARD LOST, first seen in %s (shader modules: %u, ray query rewritten: %u)", call,
          data.shaders, data.ray_query_shaders);
     log_memory(data);
-    crumbs_lost(device);
+    crumbs_lost(device, call);
 }
 
 void check_pipeline(VkDevice device, const DeviceData &data, VkResult result, const char *kind) {

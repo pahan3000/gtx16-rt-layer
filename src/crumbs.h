@@ -16,4 +16,5 @@ std::string crumbs_stage(const VkPipelineShaderStageCreateInfo &stage);
 void crumbs_pipeline(VkPipeline pipeline, const std::string &what);
 // The function to hand out in place of "below"; "below" itself if this name is not tracked.
 PFN_vkVoidFunction crumbs_hook(VkDevice device, const char *name, PFN_vkVoidFunction below);
-void crumbs_lost(VkDevice device);  // writes the report to the log
+// Writes the report to the log. "handle" is the device or one of its queues.
+void crumbs_lost(const void *handle, const char *call);
