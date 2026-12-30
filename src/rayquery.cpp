@@ -48,7 +48,7 @@ using Words = std::vector<uint32_t>;
 
 // Byte offset of the descriptor heap's address in the first scene buffer: the entry after the
 // table of scenes (kTable and kScenes in src/trace.comp).
-const uint64_t kHeapEntry = (1u + 1048576u * 6u + 65536u * 6u + 1u + 4u) * 16ull;
+const uint64_t kHeapEntry = (1u + 2097152u * 6u + 65536u * 6u + 1u + 4u) * 16ull;
 
 void emit(Words &to, uint32_t op, std::initializer_list<uint32_t> args) {
     to.push_back(uint32_t(args.size() + 1) << 16 | op);

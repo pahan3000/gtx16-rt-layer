@@ -18,7 +18,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 4. **(now)** Real BVH and traversal. The program's own triangles are traced, with many placed and moving
    objects. The search
    tree is built on the graphics card only (there is no processor version). Both a Vulkan and a DirectX 12 test trace rays and check the answers.
-   It handles up to 65536 placed objects and about a million triangles.
+   It handles up to 65536 placed objects and about two million triangles.
    `GTX16_SKIP_DRIVER=1` also skips the driver's own build. Only for programs that trace with ray
    queries alone: with ray tracing pipelines it can crash.
 5. Use it with a real program.

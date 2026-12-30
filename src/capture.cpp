@@ -22,7 +22,7 @@
 
 namespace {
 
-const uint32_t kMaxTriangles = 1 << 20;  // as in build.comp and sort.comp
+const uint32_t kMaxTriangles = 1 << 21;  // as in build.comp and sort.comp
 // Header, at most one node per triangle (2 vec4 each), 4 vec4 per triangle (see trace.comp).
 // After the room for the triangles: two 3x4 matrices for each placed object.
 const uint32_t kMaxMatrices = 65536;
@@ -499,8 +499,8 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     time_end(c, cmd, timed);
     timed = time_start(c, cmd, kBoxes);
     step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
-    // kMaxTriangles halve 18 times down to a leaf of 4.
-    for (int level = 0; level < 18; level++) step(c, cmd, push, 5, 0, 16);
+    // kMaxTriangles halve 19 times down to a leaf of 4.
+    for (int level = 0; level < 19; level++) step(c, cmd, push, 5, 0, 16);
     time_end(c, cmd, timed);
     // Tell the shaders where the scene of this acceleration structure is.
     VkAccelerationStructureDeviceAddressInfoKHR where{

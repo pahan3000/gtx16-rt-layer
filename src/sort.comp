@@ -16,7 +16,7 @@ layout(push_constant) uniform Push {  // as in build.comp; here step is the mode
     uint count, stride, indexBytes, first, step, to, objects;
 } push;
 
-const uint kSortAt = 128u + 16384u * 16u + 65536u * 16u + 1048576u * 48u;  // as in capture.cpp
+const uint kSortAt = 128u + 16384u * 16u + 65536u * 16u + 2097152u * 48u;  // as in capture.cpp
 const uint kBlock = 256u;
 
 shared uvec2 local[kBlock];
