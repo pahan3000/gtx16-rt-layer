@@ -282,6 +282,7 @@ void log_speed(const DeviceData &data) {
     logf("speed: %.1f fps, average frame %.1f ms, slowest %.1f ms", frames / seconds,
          seconds * 1000 / frames, slowest);
     log_memory(data);
+    capture_report(data.capture);
     start = now;
     frames = 0;
     slowest = 0;

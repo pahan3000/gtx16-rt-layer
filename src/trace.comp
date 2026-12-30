@@ -25,6 +25,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sc
 // of that first buffer in place of the two numbers in gtx16_start.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Table { uvec4 v[]; };
 const uint kTable = 1u + 1572864u * 6u + 65536u * 6u, kScenes = 4u;
+// Ray counters (src/capture.cpp): rays, hits, rays on an empty scene, rays on a guessed scene,
+// hits in a guessed scene. Only about 1 ray in 64 is counted, to keep it fast.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts { uint v[]; };
 // Safety limits. The program may rebuild a scene while the card is still tracing it, so the
 // tree can be half written. A search that never ends, or reads outside the buffer, loses the
 // graphics card.
@@ -45,12 +48,15 @@ struct Query {
 void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, vec3 dir, float tmax, uvec2 wanted) {
     uvec2 first = uvec2(0x11111111u, 0x22222222u);
     uvec2 found = Table(first).v[kTable].xy;  // if we do not know which the program means
+    uint known = 0u;  // 1: this is the scene the program means
     for (uint k = 1u; k <= kScenes; k++) {
         uvec4 entry = Table(first).v[kTable + k];
-        if (entry.x == wanted.x && entry.y == wanted.y && (wanted.x | wanted.y) != 0u)
+        if (entry.x == wanted.x && entry.y == wanted.y && (wanted.x | wanted.y) != 0u) {
             found = entry.zw;
+            known = 1u;
+        }
     }
-    q.from = uvec4(found, 0u, 0u);
+    q.from = uvec4(found, known, 0u);
     Hit none;
     none.hit = vec4(0.0);
     none.ids = vec4(0.0);
@@ -67,6 +73,24 @@ void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, 
 }
 
 void gtx16_end(inout Query q) { q.info.w = 1u; }
+
+// Counts a finished search.
+void gtx16_count(Query q, bool empty) {
+    uvec2 first = uvec2(0x11111111u, 0x22222222u);
+    uvec2 where = Table(first).v[kTable + kScenes + 2u].xy;
+    if ((where.x | where.y) == 0u) return;
+    uvec3 bits = floatBitsToUint(q.dir.xyz) ^ floatBitsToUint(q.origin.xyz).yzx;
+    if ((((bits.x ^ (bits.y >> 7u) ^ (bits.z << 3u)) * 2654435761u) >> 26u) != 0u) return;
+    Counts counts = Counts(where);
+    bool hit = q.committed.hit.w != 0.0;
+    atomicAdd(counts.v[0], 1u);
+    if (hit) atomicAdd(counts.v[1], 1u);
+    if (empty) atomicAdd(counts.v[2], 1u);
+    if (q.from.z == 0u) {
+        atomicAdd(counts.v[3], 1u);
+        if (hit) atomicAdd(counts.v[4], 1u);
+    }
+}
 
 void gtx16_confirm(inout Query q) {
     q.committed = q.candidate;
@@ -104,7 +128,11 @@ bool gtx16_proceed(inout Query q) {
         q.info.w = 1u;
         return false;
     }
-    if (nodes == 0u) return false;
+    if (nodes == 0u) {
+        q.info.w = 1u;
+        gtx16_count(q, true);
+        return false;
+    }
     uint corners = 1u + nodes * 2u;
     vec3 origin = q.origin.xyz, dir = q.dir.xyz;
     float tmin = q.origin.w;
@@ -183,7 +211,10 @@ bool gtx16_proceed(inout Query q) {
     }
     q.walk = uvec4(top, next, end, 0u);
     if (hit != 0u) q.committed = gtx16_hit(where, hit, best, side, 1.0);
-    if (!seen) q.info.w = 1u;
+    if (!seen) {
+        q.info.w = 1u;
+        gtx16_count(q, false);
+    }
     return seen;
 }
 

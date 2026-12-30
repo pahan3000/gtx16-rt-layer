@@ -31,13 +31,15 @@ const VkDeviceSize kSceneBytes = (kMatricesAt + VkDeviceSize(kMaxMatrices) * 6) 
 // Several scenes: up to this many buffers. Only the first has the table trace.comp reads
 // after its matrices (the scene built last, then one entry for each buffer).
 const uint32_t kScenes = 4;
-const VkDeviceSize kTableAt = kSceneBytes, kTableBytes = (2 + kScenes) * 16;  // the last: heap address
+const VkDeviceSize kTableAt = kSceneBytes, kTableBytes = (3 + kScenes) * 16;  // the last two: heap, counters
 const VkDeviceSize kHeapAt = kTableAt + (1 + kScenes) * 16;
+const VkDeviceSize kCountAt = kHeapAt + 16;  // where the ray counters are
 struct Scene {
     VkAccelerationStructureKHR of = VK_NULL_HANDLE;  // whose scene this is
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     uint64_t address = 0, used = 0;
+    uint32_t placed = 0;  // objects placed by its last build
 };
 
 struct Geometry {
@@ -138,6 +140,12 @@ struct Capture {
     std::unordered_map<uint64_t, VkAccelerationStructureKHR> objects;  // by device address
     Scene scenes[kScenes];  // the first is made with the device, the rest when needed
     uint64_t scene_builds = 0;
+    // Ray counters the shaders add to, read by us.
+    VkBuffer count_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory count_memory = VK_NULL_HANDLE;
+    uint64_t count_address = 0;
+    const volatile uint32_t *counts = nullptr;
+    uint32_t counted[5] = {};  // as last reported
 };
 
 namespace {
@@ -426,6 +434,39 @@ bool make_scene(Capture &c, Scene &scene, VkDeviceSize bytes) {
     return true;
 }
 
+// A small buffer in memory that both sides see. Without it nothing is counted.
+void make_counters(Capture &c, PFN_vkGetDeviceProcAddr gdpa) {
+    const auto map = (PFN_vkMapMemory)gdpa(c.device, "vkMapMemory");
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = 64;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (!map || c.CreateBuffer(c.device, &info, nullptr, &c.count_buffer) != VK_SUCCESS) return;
+    VkMemoryRequirements need;
+    c.GetBufferMemoryRequirements(c.device, c.count_buffer, &need);
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+    allocate.allocationSize = need.size;
+    const VkMemoryPropertyFlags wanted =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t &type = allocate.memoryTypeIndex;
+    while (type < c.types.memoryTypeCount &&
+           !((need.memoryTypeBits >> type & 1) &&
+             (c.types.memoryTypes[type].propertyFlags & wanted) == wanted))
+        type++;
+    void *seen = nullptr;
+    if (type >= c.types.memoryTypeCount ||
+        c.AllocateMemory(c.device, &allocate, nullptr, &c.count_memory) != VK_SUCCESS ||
+        c.BindBufferMemory(c.device, c.count_buffer, c.count_memory, 0) != VK_SUCCESS ||
+        map(c.device, c.count_memory, 0, VK_WHOLE_SIZE, 0, &seen) != VK_SUCCESS)
+        return;
+    std::memset(seen, 0, 64);
+    c.counts = static_cast<uint32_t *>(seen);
+    VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    where.buffer = c.count_buffer;
+    c.count_address = c.GetBufferDeviceAddress(c.device, &where);
+}
+
 // The buffer for the scene the program builds into `to`: the one it had, a free one, or the
 // one not built for the longest time. The first buffer if no more can be made.
 uint32_t scene_for(Capture &c, VkAccelerationStructureKHR to) {
@@ -476,6 +517,7 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     const uint32_t slot = scene_for(c, build.to);
     Scene &scene = c.scenes[slot];
     scene.used = ++c.scene_builds;
+    scene.placed = build.count;
     push.scene = scene.address;
     push.work = c.work;
     push.instances = build.instances;
@@ -747,6 +789,8 @@ static bool clear_scene(Capture &c, PFN_vkGetDeviceProcAddr gdpa, uint32_t famil
         CmdFillBuffer(cmd, c.scenes[0].buffer, kTableAt, kTableBytes, 0);
         CmdFillBuffer(cmd, c.scenes[0].buffer, kTableAt, 4, (uint32_t)c.scenes[0].address);
         CmdFillBuffer(cmd, c.scenes[0].buffer, kTableAt + 4, 4, (uint32_t)(c.scenes[0].address >> 32));
+        CmdFillBuffer(cmd, c.scenes[0].buffer, kCountAt, 4, (uint32_t)c.count_address);
+        CmdFillBuffer(cmd, c.scenes[0].buffer, kCountAt + 4, 4, (uint32_t)(c.count_address >> 32));
         full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -810,6 +854,7 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         c->GetBufferDeviceAddress =
             (PFN_vkGetBufferDeviceAddress)gdpa(device, "vkGetBufferDeviceAddressKHR");
 
+    make_counters(*c, gdpa);
     Scene &first = c->scenes[0];
     bool ok = make_scene(*c, first, kSceneBytes + kTableBytes) &&
               clear_scene(*c, gdpa, family, set_loader_data);
@@ -887,9 +932,26 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     return c;
 }
 
+void capture_report(Capture *c) {
+    if (!c || !c->counts) return;
+    std::lock_guard<std::mutex> guard(c->lock);
+    uint32_t n[5];
+    for (int i = 0; i < 5; i++) {
+        const uint32_t now = c->counts[i];
+        n[i] = now - c->counted[i];
+        c->counted[i] = now;
+    }
+    c->log("rays (1 in 64 counted): %u, hit %u, empty scene %u, guessed scene %u (hit %u); "
+           "objects placed per scene: %u %u %u %u",
+           n[0], n[1], n[2], n[3], n[4], c->scenes[0].placed, c->scenes[1].placed,
+           c->scenes[2].placed, c->scenes[3].placed);
+}
+
 void capture_destroy(Capture *c) {
     if (!c) return;
     report_times(*c);
+    if (c->count_buffer) c->DestroyBuffer(c->device, c->count_buffer, nullptr);
+    if (c->count_memory) c->FreeMemory(c->device, c->count_memory, nullptr);
     if (c->work_buffer) c->DestroyBuffer(c->device, c->work_buffer, nullptr);
     if (c->work_memory) c->FreeMemory(c->device, c->work_memory, nullptr);
     if (c->builder) c->DestroyPipeline(c->device, c->builder, nullptr);
