@@ -15,7 +15,7 @@ enum : uint32_t {
     OpFunction = 54, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62,
     OpDecorate = 71, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpCopyObject = 83,
     OpIAdd = 128, OpBitcast = 124,
-    OpConvertFToU = 109, OpConvertFToS = 110, OpLabel = 248,
+    OpConvertFToU = 109, OpConvertFToS = 110, OpLabel = 248, OpConvertToScene = 4447,
     OpTraceRay = 4445, OpTypeAccelerationStructure = 5341,
     OpTypeRayQuery = 4472, OpInitialize = 4473, OpTerminate = 4474, OpGenerate = 4475,
     OpConfirm = 4476, OpProceed = 4477, OpGetType = 4479, OpGetVertexPositions = 5340,
@@ -76,6 +76,8 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     std::unordered_map<uint32_t, bool> int_signed;    // int type id -> signed
     std::unordered_map<uint32_t, uint32_t> columns;   // matrix type id -> column type
     std::set<uint32_t> scenes, still_needed;          // acceleration structures
+    std::unordered_map<uint32_t, uint32_t> address_of;  // scene made from an address -> that value
+    std::unordered_map<uint32_t, uint32_t> copy_of;     // OpCopyObject
     for (size_t i = 5; i < words;) {
         const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
         if (!count || i + count > words) return false;  // broken shader: leave it alone
@@ -102,6 +104,10 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             numbers[w[2]] = w[3];
         } else if (op == OpInitialize && count >= 3) {
             scenes.insert(w[2]);
+        } else if (op == OpConvertToScene && count == 4) {
+            address_of[w[2]] = w[3];
+        } else if (op == OpCopyObject && count == 4) {
+            copy_of[w[2]] = w[3];
         } else if (op == OpTraceRay && count >= 2) {
             still_needed.insert(w[1]);
         }
@@ -112,11 +118,31 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
 
     uint32_t bound = code[3];
 
+    // Is each of those address values a 64 bit number or a pair of 32 bit numbers?
+    std::unordered_map<uint32_t, bool> is_long;  // value id -> 64 bit number
+    {
+        uint32_t long_type = 0, pair_type = 0;
+        auto found = types.find({OpTypeInt, 64, 0});
+        if (found != types.end()) long_type = found->second;
+        auto narrow = types.find({OpTypeInt, 32, 0});
+        if (narrow != types.end()) {
+            auto pair = types.find({OpTypeVector, narrow->second, 2});
+            if (pair != types.end()) pair_type = pair->second;
+        }
+        std::set<uint32_t> wanted;
+        for (const auto &a : address_of) wanted.insert(a.second);
+        for (size_t i = 5; i < words; i += code[i] >> 16)
+            if ((code[i] >> 16) >= 3 && wanted.count(code[i + 2]) && code[i + 1] &&
+                (code[i + 1] == long_type || code[i + 1] == pair_type))
+                is_long[code[i + 2]] = code[i + 1] == long_type;
+    }
+
     // Add our tracing code (src/trace.comp), with its ids moved out of the way.
     Words lib_notes, lib_types, lib_globals, lib_body;
     std::unordered_map<uint32_t, uint32_t> moved;  // id in the library -> id here
     uint32_t lib_base = 0, float_type = 0, vec2_type = 0, vec4_type = 0;
-    uint32_t float_zero = 0, uint_zero = 0, uint_type = 0, void_type = 0, bool_type = 0;
+    uint32_t float_zero = 0, uint_zero = 0, uint_type = 0, void_type = 0, bool_type = 0, pair_type = 0;
+    uint32_t no_address = 0;
     const bool new_ext = triangle && !ext_id;
     if (triangle) {
         lib_base = bound;
@@ -175,12 +201,13 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         uint_type = type_of({OpTypeInt, 32, 0});
         void_type = type_of({OpTypeVoid});
         bool_type = type_of({20 /* OpTypeBool */});
+        pair_type = type_of({OpTypeVector, uint_type, 2});
     }
 
     Words head(code, code + 5), hoisted, rest, constants, body;
     std::unordered_map<uint32_t, uint32_t> zero_of;  // type id -> "all zero" constant id
     std::set<uint32_t> dropped;
-    uint32_t query_type = 0, vars[7] = {};  // [0]: a copy of the query
+    uint32_t query_type = 0, vars[8] = {};  // [0]: a copy of the query
     bool in_functions = false, extension_added = false, import_added = false, types_started = false;
     bool need_vars = false;
 
@@ -233,7 +260,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             keep();
         } else if (op == OpLabel && need_vars) {
             keep();
-            for (int k = 0; k < 7; k++) {
+            for (int k = 0; k < 8; k++) {
                 vars[k] = bound++;
                 emit(to, OpVariable, {lib_base + kLibParams[k], vars[k], 7 /* Function */});
             }
@@ -254,9 +281,28 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                 }
                 emit(to, OpStore, {vars[k], value});
             }
+            // Which scene the program means, if it was made from an address.
+            uint32_t from = w[2];
+            while (copy_of.count(from)) from = copy_of[from];
+            uint32_t value = 0;
+            auto made = address_of.find(from);
+            if (made != address_of.end() && is_long.count(made->second)) {
+                value = made->second;
+                if (is_long[value]) {
+                    value = bound++;
+                    emit(to, OpBitcast, {pair_type, value, made->second});
+                }
+            } else {
+                if (!no_address) {
+                    no_address = bound++;
+                    emit(constants, OpConstantNull, {pair_type, no_address});
+                }
+                value = no_address;
+            }
+            emit(to, OpStore, {vars[7], value});
             const uint32_t none = bound++, state = bound++;
             emit(to, OpFunctionCall, {void_type, none, lib_base + kLibStart, vars[0], vars[1],
-                                      vars[2], vars[3], vars[4], vars[5], vars[6]});
+                                      vars[2], vars[3], vars[4], vars[5], vars[6], vars[7]});
             emit(to, OpLoad, {query_type, state, vars[0]});
             emit(to, OpStore, {w[1], state});
         } else if (triangle && (op == OpProceed || op == OpConfirm || op == OpTerminate)) {
@@ -275,7 +321,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         } else if (is_getter(op) && count >= 4) {
             const uint32_t type = w[1], id = w[2];
             const bool committed = count >= 5 && numbers.count(w[4]) && numbers[w[4]] == 1;
-            const uint32_t which = committed ? 5 : 6;  // the hit in the query (trace.comp)
+            const uint32_t which = committed ? 6 : 7;  // the hit in the query (trace.comp)
             // Where in the hit the value is: {which member, which part}.
             uint32_t member = 0, part_of = 0;
             bool known = true;

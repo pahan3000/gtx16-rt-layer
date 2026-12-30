@@ -18,8 +18,13 @@
 layout(local_size_x = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Scene { vec4 v[]; };
-// The layer puts the real address here. No pointer variable, so no extra SPIR-V rules apply.
+// Which scene to search. No pointer variable, so no extra SPIR-V rules apply.
 #define scene Scene(where)
+// At the end of the first scene buffer (src/capture.cpp): the scene built last, then
+// (acceleration structure address, scene address) for each scene. The layer puts the address
+// of that first buffer in place of the two numbers in gtx16_start.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Table { uvec4 v[]; };
+const uint kTable = 1u + 1048576u * 6u + 65536u * 6u, kScenes = 4u;
 
 struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
 struct Query {
@@ -27,12 +32,21 @@ struct Query {
     vec4 dir;     // w: tmax
     uvec4 info;   // ray flags, cull mask, not used, 1: search is over
     uvec4 walk;   // nodes left on the stack, next triangle of the leaf, end of the leaf
+    uvec4 from;    // xy: address of the scene buffer to search
     uint stack[32];
     Hit committed;
     Hit candidate;
 };
 
-void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, vec3 dir, float tmax) {
+void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, vec3 dir, float tmax, uvec2 wanted) {
+    uvec2 first = uvec2(0x11111111u, 0x22222222u);
+    uvec2 found = Table(first).v[kTable].xy;  // if we do not know which the program means
+    for (uint k = 1u; k <= kScenes; k++) {
+        uvec4 entry = Table(first).v[kTable + k];
+        if (entry.x == wanted.x && entry.y == wanted.y && (wanted.x | wanted.y) != 0u)
+            found = entry.zw;
+    }
+    q.from = uvec4(found, 0u, 0u);
     Hit none;
     none.hit = vec4(0.0);
     none.ids = vec4(0.0);
@@ -56,8 +70,7 @@ void gtx16_confirm(inout Query q) {
 }
 
 // What a ray query can tell about the triangle that starts at c.
-Hit gtx16_hit(uint c, vec3 tuv, float side, float w) {
-    uvec2 where = uvec2(0x11111111u, 0x22222222u);
+Hit gtx16_hit(uvec2 where, uint c, vec3 tuv, float side, float w) {
     vec4 rest = scene.v[c + 3u];
     Hit found;
     found.hit = vec4(tuv, w);
@@ -70,7 +83,7 @@ Hit gtx16_hit(uint c, vec3 tuv, float side, float w) {
 
 // True: a see-through triangle is waiting in q.candidate. False: the search is over.
 bool gtx16_proceed(inout Query q) {
-    uvec2 where = uvec2(0x11111111u, 0x22222222u);
+    uvec2 where = q.from.xy;
     uint nodes = uint(scene.v[0].x);
     uint flags = q.info.x;
     if (q.info.w != 0u || nodes == 0u || (flags & 0x100u) != 0u) return false;
@@ -111,7 +124,7 @@ bool gtx16_proceed(inout Query q) {
             float turned = det * scene.v[c + 1u].w;  // above 0: the front side
             if ((own & 2u) == 0u && (flags & (turned > 0.0 ? 0x20u : 0x10u)) != 0u) continue;
             if (!full) {  // the program has to decide
-                q.candidate = gtx16_hit(c, vec3(t, u, v), turned, 0.0);  // w 0: a triangle
+                q.candidate = gtx16_hit(where, c, vec3(t, u, v), turned, 0.0);  // w 0: a triangle
                 seen = true;
                 for (uint k = 0u; k < top; k++) q.stack[k] = stack[k];  // to go on from here
                 break;
@@ -148,14 +161,14 @@ bool gtx16_proceed(inout Query q) {
         end = first + count;
     }
     q.walk = uvec4(top, next, end, 0u);
-    if (hit != 0u) q.committed = gtx16_hit(hit, best, side, 1.0);
+    if (hit != 0u) q.committed = gtx16_hit(where, hit, best, side, 1.0);
     if (!seen) q.info.w = 1u;
     return seen;
 }
 
 void main() {
     Query q;
-    gtx16_start(q, 0u, 0xffu, vec3(0.0), 0.0, vec3(1.0), 1.0);
+    gtx16_start(q, 0u, 0xffu, vec3(0.0), 0.0, vec3(1.0), 1.0, uvec2(0u));
     while (gtx16_proceed(q)) gtx16_confirm(q);
     gtx16_end(q);
 }

@@ -7,8 +7,14 @@
 // ignores back sides.
 // After changing this file run:
 //   glslangValidator --target-env vulkan1.2 --vn kRayQueryShader src/test.comp -o src/test_shader.h
+//   glslangValidator --target-env vulkan1.2 -DBY_ADDRESS --vn kAddressShader src/test.comp -o src/test_address_shader.h
 layout(local_size_x = 64) in;
+#ifdef BY_ADDRESS  // for the test with two scenes
+layout(push_constant) uniform Push { uvec2 scene_at; };
+#define scene accelerationStructureEXT(scene_at)
+#else
 layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+#endif
 layout(set = 0, binding = 1, std430) buffer Out { vec4 v[]; } result;
 
 void main() {

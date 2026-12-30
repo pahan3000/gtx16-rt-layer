@@ -27,6 +27,16 @@ const uint32_t kMaxTriangles = 1 << 20;  // as in build.comp and sort.comp
 const uint32_t kMaxMatrices = 65536;
 const VkDeviceSize kMatricesAt = 1 + VkDeviceSize(kMaxTriangles) * 6;  // in vec4
 const VkDeviceSize kSceneBytes = (kMatricesAt + VkDeviceSize(kMaxMatrices) * 6) * 16;
+// Several scenes: up to this many buffers. Only the first has the table trace.comp reads
+// after its matrices (the scene built last, then one entry for each buffer).
+const uint32_t kScenes = 4;
+const VkDeviceSize kTableAt = kSceneBytes, kTableBytes = (1 + kScenes) * 16;
+struct Scene {
+    VkAccelerationStructureKHR of = VK_NULL_HANDLE;  // whose scene this is
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint64_t address = 0, used = 0;
+};
 
 struct Geometry {
     VkAccelerationStructureGeometryTrianglesDataKHR data;
@@ -110,9 +120,8 @@ struct Capture {
     unsigned gpu_builds = 0;
     std::mutex lock;
     std::unordered_map<uint64_t, VkAccelerationStructureKHR> objects;  // by device address
-    VkBuffer scene_buffer = VK_NULL_HANDLE;
-    VkDeviceMemory scene_memory = VK_NULL_HANDLE;
-    uint64_t address = 0;
+    Scene scenes[kScenes];  // the first is made with the device, the rest when needed
+    uint64_t scene_builds = 0;
 };
 
 namespace {
@@ -315,6 +324,77 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
     restore(c, cmd);
 }
 
+// A buffer for one scene, in normal graphics card memory. Not the small part the CPU can also
+// see: a game may have no room left there. Any other memory only if this fails.
+bool make_scene(Capture &c, Scene &scene, VkDeviceSize bytes) {
+    const VkPhysicalDeviceMemoryProperties &memory = c.types;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = bytes;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (!c.GetBufferDeviceAddress ||
+        c.CreateBuffer(c.device, &info, nullptr, &scene.buffer) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements need;
+    c.GetBufferMemoryRequirements(c.device, scene.buffer, &need);
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+    allocate.allocationSize = need.size;
+    auto find = [&](VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags unwanted) {
+        uint32_t type = 0;
+        while (type < memory.memoryTypeCount &&
+               !((need.memoryTypeBits >> type & 1) &&
+                 (memory.memoryTypes[type].propertyFlags & wanted) == wanted &&
+                 !(memory.memoryTypes[type].propertyFlags & unwanted)))
+            type++;
+        return type;
+    };
+    auto take = [&](uint32_t type) {
+        allocate.memoryTypeIndex = type;
+        return type < memory.memoryTypeCount &&
+               c.AllocateMemory(c.device, &allocate, nullptr, &scene.memory) == VK_SUCCESS;
+    };
+    const bool local = take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ||
+                       take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0));  // e.g. shared memory
+    const bool allocated = local || take(find(0, 0));
+    c.log(local ? "scene is in graphics card memory"
+                : "scene did NOT fit in graphics card memory: this will be slow");
+    if (!allocated || c.BindBufferMemory(c.device, scene.buffer, scene.memory, 0) != VK_SUCCESS) {
+        c.DestroyBuffer(c.device, scene.buffer, nullptr);
+        if (allocated) c.FreeMemory(c.device, scene.memory, nullptr);
+        scene.buffer = VK_NULL_HANDLE;
+        scene.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    const uint32_t type = allocate.memoryTypeIndex;
+    c.log("GPU scene buffer: %.1f MiB, memory type %u, heap %u, flags 0x%x",
+          double(need.size) / (1024.0 * 1024.0), type, memory.memoryTypes[type].heapIndex,
+          memory.memoryTypes[type].propertyFlags);
+    VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    where.buffer = scene.buffer;
+    scene.address = c.GetBufferDeviceAddress(c.device, &where);
+    return true;
+}
+
+// The buffer for the scene the program builds into `to`: the one it had, a free one, or the
+// one not built for the longest time. The first buffer if no more can be made.
+uint32_t scene_for(Capture &c, VkAccelerationStructureKHR to) {
+    uint32_t pick = kScenes;
+    for (uint32_t i = 0; i < kScenes; i++)
+        if (c.scenes[i].of == to) return i;
+    for (uint32_t i = 0; i < kScenes && pick == kScenes; i++)
+        if (!c.scenes[i].of) pick = i;
+    if (pick == kScenes) {
+        pick = 0;
+        for (uint32_t i = 1; i < kScenes; i++)
+            if (c.scenes[i].used < c.scenes[pick].used) pick = i;
+    }
+    if (!c.scenes[pick].address && !make_scene(c, c.scenes[pick], kSceneBytes)) pick = 0;
+    c.scenes[pick].of = to;
+    return pick;
+}
+
 // Records the GPU work that places the objects and builds the tree over all their triangles.
 void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     if (build.count > kMaxPlaced) {
@@ -344,7 +424,10 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.builder);
     BuildPush push{};
-    push.scene = c.address;
+    const uint32_t slot = scene_for(c, build.to);
+    Scene &scene = c.scenes[slot];
+    scene.used = ++c.scene_builds;
+    push.scene = scene.address;
     push.work = c.work;
     push.instances = build.instances;
     push.stride = build.pointers;  // in these steps: the list holds addresses
@@ -370,6 +453,19 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     // kMaxTriangles halve 18 times down to a leaf of 4.
     for (int level = 0; level < 18; level++) step(c, cmd, push, 5, 0, 16);
     time_end(c, cmd, timed);
+    // Tell the shaders where the scene of this acceleration structure is.
+    VkAccelerationStructureDeviceAddressInfoKHR where{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+    where.accelerationStructure = build.to;
+    const uint64_t latest[2] = {scene.address, 0},
+                   entry[2] = {c.GetAccelerationStructureDeviceAddressKHR(c.device, &where),
+                               scene.address};
+    full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt, 16, latest);
+    c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt + (1 + slot) * 16, 16, entry);
+    full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
     restore(c, cmd);
     if (++c.gpu_builds <= 10)
         c.log("scene built on the GPU: %u placed objects, %u kept objects", build.count,
@@ -438,6 +534,8 @@ HOOK(void, DestroyAccelerationStructureKHR)(VkDevice device, VkAccelerationStruc
         std::lock_guard<std::mutex> guard(c.lock);
         c.kept.erase(object);
         c.unbuilt.erase(object);
+        for (Scene &scene : c.scenes)
+            if (scene.of == object) scene.of = VK_NULL_HANDLE;
         for (auto i = c.objects.begin(); i != c.objects.end();)
             i = i->second == object ? c.objects.erase(i) : std::next(i);
     }
@@ -552,7 +650,11 @@ static bool clear_scene(Capture &c, PFN_vkGetDeviceProcAddr gdpa, uint32_t famil
               set_loader_data(c.device, cmd) == VK_SUCCESS &&
               BeginCommandBuffer(cmd, &begin) == VK_SUCCESS;
     if (ok) {
-        CmdFillBuffer(cmd, c.scene_buffer, 0, 16, 0);
+        // The first scene is empty, and it is what the table points at.
+        CmdFillBuffer(cmd, c.scenes[0].buffer, 0, 16, 0);
+        CmdFillBuffer(cmd, c.scenes[0].buffer, kTableAt, kTableBytes, 0);
+        CmdFillBuffer(cmd, c.scenes[0].buffer, kTableAt, 4, (uint32_t)c.scenes[0].address);
+        CmdFillBuffer(cmd, c.scenes[0].buffer, kTableAt + 4, 4, (uint32_t)(c.scenes[0].address >> 32));
         full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -605,53 +707,9 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         c->GetBufferDeviceAddress =
             (PFN_vkGetBufferDeviceAddress)gdpa(device, "vkGetBufferDeviceAddressKHR");
 
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = kSceneBytes;
-    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bool ok = c->GetBufferDeviceAddress &&
-              c->CreateBuffer(device, &info, nullptr, &c->scene_buffer) == VK_SUCCESS;
-    if (ok) {
-        VkMemoryRequirements need;
-        c->GetBufferMemoryRequirements(device, c->scene_buffer, &need);
-        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
-        allocate.allocationSize = need.size;
-        // Normal graphics card memory. Not the small part the CPU can also see: a game may
-        // have no room left there. Any other memory only if this fails.
-        auto find = [&](VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags unwanted) {
-            uint32_t type = 0;
-            while (type < memory.memoryTypeCount &&
-                   !((need.memoryTypeBits >> type & 1) &&
-                     (memory.memoryTypes[type].propertyFlags & wanted) == wanted &&
-                     !(memory.memoryTypes[type].propertyFlags & unwanted)))
-                type++;
-            return type;
-        };
-        auto take = [&](uint32_t type) {
-            allocate.memoryTypeIndex = type;
-            return type < memory.memoryTypeCount &&
-                   c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS;
-        };
-        bool local = take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ||
-                     take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0));  // e.g. shared memory
-        const bool allocated = local || take(find(0, 0));
-        c->log(local ? "scene is in graphics card memory"
-                     : "scene did NOT fit in graphics card memory: this will be slow");
-        ok = allocated &&
-             c->BindBufferMemory(device, c->scene_buffer, c->scene_memory, 0) == VK_SUCCESS &&
-             clear_scene(*c, gdpa, family, set_loader_data);
-        if (ok) {
-            const uint32_t type = allocate.memoryTypeIndex;
-            c->log("GPU scene buffer: %.1f MiB, memory type %u, heap %u, flags 0x%x",
-                   double(need.size) / (1024.0 * 1024.0), type,
-                   memory.memoryTypes[type].heapIndex, memory.memoryTypes[type].propertyFlags);
-            VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-            where.buffer = c->scene_buffer;
-            c->address = c->GetBufferDeviceAddress(device, &where);
-        }
-    }
+    Scene &first = c->scenes[0];
+    bool ok = make_scene(*c, first, kSceneBytes + kTableBytes) &&
+              clear_scene(*c, gdpa, family, set_loader_data);
     if (ok) {
         VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BuildPush)};
@@ -722,7 +780,7 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     }
     std::lock_guard<std::mutex> guard(g_lock);
     g_captures[key(device)] = c;
-    if (!ok) c->address = 0;  // the caller checks this
+    if (!ok) c->scenes[0].address = 0;  // the caller checks this
     return c;
 }
 
@@ -734,8 +792,10 @@ void capture_destroy(Capture *c) {
     if (c->builder) c->DestroyPipeline(c->device, c->builder, nullptr);
     if (c->sorter) c->DestroyPipeline(c->device, c->sorter, nullptr);
     if (c->builder_layout) c->DestroyPipelineLayout(c->device, c->builder_layout, nullptr);
-    if (c->scene_buffer) c->DestroyBuffer(c->device, c->scene_buffer, nullptr);
-    if (c->scene_memory) c->FreeMemory(c->device, c->scene_memory, nullptr);
+    for (Scene &scene : c->scenes) {
+        if (scene.buffer) c->DestroyBuffer(c->device, scene.buffer, nullptr);
+        if (scene.memory) c->FreeMemory(c->device, scene.memory, nullptr);
+    }
     {
         std::lock_guard<std::mutex> guard(g_lock);
         g_captures.erase(key(c->device));
@@ -743,4 +803,4 @@ void capture_destroy(Capture *c) {
     delete c;
 }
 
-uint64_t capture_address(const Capture *c) { return c->address; }
+uint64_t capture_address(const Capture *c) { return c->scenes[0].address; }

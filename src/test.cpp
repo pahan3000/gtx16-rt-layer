@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "expected.h"
+#include "test_address_shader.h"
 #include "test_shader.h"
 
 #ifdef _WIN32
@@ -68,9 +69,11 @@ static void *make_input(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 
 // Runs the 256 rays on the GPU and compares every answer. With `other`, the same scene is
 // given in the rarer ways: geometries with their own matrix, and a list of addresses.
+// With `two`, there are two scenes (the second is the first, moved), and the shader is told
+// which to search by its address.
 static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, VkPipeline pipeline,
                     VkPipelineLayout layout, VkDescriptorSetLayout set_layout, uint32_t family,
-                    PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa, bool other) {
+                    PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa, bool other, bool two) {
     auto memory_props = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
         instance, "vkGetPhysicalDeviceMemoryProperties");
 #define D(name) auto name = (PFN_##name)gdpa(device, #name)
@@ -80,7 +83,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     D(vkCreateCommandPool); D(vkDestroyCommandPool); D(vkAllocateCommandBuffers);
     D(vkBeginCommandBuffer); D(vkEndCommandBuffer); D(vkCmdBindPipeline);
     D(vkCmdBindDescriptorSets); D(vkCmdDispatch); D(vkCmdPipelineBarrier); D(vkGetDeviceQueue);
-    D(vkQueueSubmit); D(vkQueueWaitIdle);
+    D(vkQueueSubmit); D(vkQueueWaitIdle); D(vkCmdPushConstants);
 #define OK(call) if ((call) != VK_SUCCESS) return fail("BVH test: " #call)
 
     const VkDeviceSize size = 3072 * 4 * sizeof(float);  // twelve results per ray
@@ -302,13 +305,71 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &built, 0, nullptr, 0, nullptr);
     }
-    vkCmdDispatch(cmd, 4, 1, 1);
+    // The second scene: the same objects, all moved. Built last, so finding the first one
+    // shows that the address is followed.
+    const float moved[3] = {0.1f, -0.2f, 0.3f};
+    VkAccelerationStructureKHR second = VK_NULL_HANDLE;
+    VkDeviceAddress scene_at[2] = {0, 0};
+    VkCommandBuffer trace[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    if (two) {
+        VkDeviceAddress list_at, scratch_at;
+        auto *list = (VkAccelerationStructureInstanceKHR *)input(2 * sizeof(*object_list), source,
+                                                                 &list_at);
+        if (!list) return fail("BVH test: could not make the input buffers");
+        for (int i = 0; i < 2; i++) {
+            list[i] = record(i);
+            for (int k = 0; k < 3; k++) list[i].transform.matrix[k][3] += moved[k];
+        }
+        VkAccelerationStructureGeometryKHR its = geometry[3];
+        its.geometry.instances.data.deviceAddress = list_at;
+        VkAccelerationStructureBuildGeometryInfoKHR build = builds[2];
+        build.pGeometries = &its;
+        const VkAccelerationStructureBuildRangeInfoKHR its_range{2, 0, 0, 0}, *ranges = &its_range;
+        VkAccelerationStructureBuildSizesInfoKHR sizes{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                                                &build, &its_range.primitiveCount, &sizes);
+        if (!input(sizes.accelerationStructureSize,
+                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, &unused))
+            return fail("BVH test: could not make the build buffers");
+        VkAccelerationStructureCreateInfoKHR aci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        aci.buffer = buffers.back();
+        aci.size = sizes.accelerationStructureSize;
+        aci.type = build.type;
+        OK(vkCreateAccelerationStructureKHR(device, &aci, nullptr, &second));
+        if (!input(sizes.buildScratchSize + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch_at))
+            return fail("BVH test: could not make the build buffers");
+        build.dstAccelerationStructure = second;
+        build.scratchData.deviceAddress = (scratch_at + 255) & ~VkDeviceAddress(255);
+        vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, &ranges);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &built, 0, nullptr, 0, nullptr);
+        for (int i = 0; i < 2; i++) {
+            VkAccelerationStructureDeviceAddressInfoKHR where{
+                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+            where.accelerationStructure = i ? second : objects[2];
+            scene_at[i] = vkGetAccelerationStructureDeviceAddressKHR(device, &where);
+        }
+    } else {
+        vkCmdDispatch(cmd, 4, 1, 1);
+    }
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                          &barrier, 0, nullptr, 0, nullptr);
     OK(vkEndCommandBuffer(cmd));
+    for (int i = 0; two && i < 2; i++) {  // one command buffer to search each scene
+        OK(vkAllocateCommandBuffers(device, &cbai, &trace[i]));
+        OK(vkBeginCommandBuffer(trace[i], &begin));
+        vkCmdBindPipeline(trace[i], VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(trace[i], VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(trace[i], layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &scene_at[i]);
+        vkCmdDispatch(trace[i], 4, 1, 1);
+        vkCmdPipelineBarrier(trace[i], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+        OK(vkEndCommandBuffer(trace[i]));
+    }
     VkQueue queue;
     vkGetDeviceQueue(device, family, 0, &queue);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -321,8 +382,16 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         for (int i = 0; i < 2; i++)
             for (int k = 0; k < 3; k++)
                 record(i).transform.matrix[k][3] = place[i].matrix[k][3] + shift[k];
-        OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
-        OK(vkQueueWaitIdle(queue));
+        if (!two || !frame) {
+            OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+            OK(vkQueueWaitIdle(queue));
+        }
+        if (two) {
+            VkSubmitInfo search = submit;
+            search.pCommandBuffers = &trace[frame];
+            OK(vkQueueSubmit(queue, 1, &search, VK_NULL_HANDLE));
+            OK(vkQueueWaitIdle(queue));
+        }
         int right = 0, hits = 0, named = 0, sided = 0, placed = 0, through = 0, culled = 0;
         for (int i = 0; i < 256; i++) {
             float t, u, v;
@@ -398,7 +467,8 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
             hits += r[3] == 1.0f;
         }
         std::printf("BVH test %s%s: %d of 256 rays correct (%d hit)\n",
-                    frame ? "after moving" : "with 2 objects",
+                    two ? (frame ? "of the second scene" : "of the first scene")
+                        : frame ? "after moving" : "with 2 objects",
                     other ? ", own matrices and address list" : "", right, hits);
         std::printf("  names the right triangle and object: %d of 256\n", named);
         std::printf("  right side of the triangle: %d of 256, object's position and rotation: %d of 256\n",
@@ -410,6 +480,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
 
     vkDestroyCommandPool(device, commands, nullptr);
     for (auto object : objects) vkDestroyAccelerationStructureKHR(device, object, nullptr);
+    if (second) vkDestroyAccelerationStructureKHR(device, second, nullptr);
     for (size_t i = 0; i < buffers.size(); i++) {
         vkDestroyBuffer(device, buffers[i], nullptr);
         vkFreeMemory(device, memories[i], nullptr);
@@ -579,10 +650,35 @@ int main() {
         std::printf("Ray query shader accepted: yes\n");
         if (vkGetDeviceProcAddr(device, "vkGtx16Triangle") &&
             (run_rays(instance, gpu, device, pipeline, layout, set, qci.queueFamilyIndex, gipa,
-                      vkGetDeviceProcAddr, false) ||
+                      vkGetDeviceProcAddr, false, false) ||
              run_rays(instance, gpu, device, pipeline, layout, set, qci.queueFamilyIndex, gipa,
-                      vkGetDeviceProcAddr, true)))
+                      vkGetDeviceProcAddr, true, false)))
             return 1;
+        if (vkGetDeviceProcAddr(device, "vkGtx16Triangle")) {  // two scenes at once
+            const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+            layout_info.pushConstantRangeCount = 1;
+            layout_info.pPushConstantRanges = &range;
+            VkPipelineLayout two_layout;
+            VkShaderModule two_shader;
+            VkPipeline two_pipeline;
+            sci.codeSize = sizeof(kAddressShader);
+            sci.pCode = kAddressShader;
+            if (vkCreatePipelineLayout(device, &layout_info, nullptr, &two_layout) != VK_SUCCESS ||
+                vkCreateShaderModule(device, &sci, nullptr, &two_shader) != VK_SUCCESS)
+                return fail("could not create the two scenes shader");
+            VkComputePipelineCreateInfo info = pci;
+            info.stage.module = two_shader;
+            info.layout = two_layout;
+            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &two_pipeline) !=
+                VK_SUCCESS)
+                return fail("the driver rejected the two scenes shader");
+            if (run_rays(instance, gpu, device, two_pipeline, two_layout, set, qci.queueFamilyIndex,
+                         gipa, vkGetDeviceProcAddr, false, true))
+                return 1;
+            vkDestroyPipeline(device, two_pipeline, nullptr);
+            vkDestroyShaderModule(device, two_shader, nullptr);
+            vkDestroyPipelineLayout(device, two_layout, nullptr);
+        }
         const char *bench = std::getenv("GTX16_BENCH");
         const char *unsorted = std::getenv("GTX16_NO_SORT");
         if (bench && *bench == '1' && vkGetDeviceProcAddr(device, "vkGtx16Triangle")) {

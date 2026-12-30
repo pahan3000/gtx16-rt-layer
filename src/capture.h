@@ -1,6 +1,6 @@
 // Reads the triangles and placed objects a program builds into acceleration structures and
 // makes one BVH of the whole scene. Not done yet: instance masks and numbers, several scenes
-// at once, secondary command buffers, and keeping the BVH unchanged while the GPU still reads it.
+// secondary command buffers, and keeping the BVH unchanged while the GPU still reads it.
 #pragma once
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>

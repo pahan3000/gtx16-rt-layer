@@ -45,6 +45,9 @@ tests = {
                    init("q", "s") + LOOP + f"return {T};\n}}\n"),
  "scene_address": cs("rayQueryEXT q;\n" + init("q", "accelerationStructureEXT(address)") + LOOP + f"v[0].x = {T};\n",
                      "layout(push_constant) uniform P { uvec2 address; };\n"),
+ "scene_address64": cs("rayQueryEXT q;\n" + init("q", "accelerationStructureEXT(address)") + LOOP + f"v[0].x = {T};\n",
+                      "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+                      "layout(push_constant) uniform P { uint64_t address; };\n"),
  "math": cs("v[2] = vec4(normalize(v[3].xyz), 1);\n" + ONE + f"v[0].x = sqrt({T});\n"),
  "buffer_ref": cs(ONE + f"p.v[0].x = {T};\n",
      "#extension GL_EXT_buffer_reference : require\nlayout(buffer_reference, std430) buffer R { vec4 v[]; };\n"
