@@ -271,13 +271,17 @@ void sort_pass(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t mode, 
                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
-// Sorts up to kMaxTriangles (key, triangle) pairs: blocks of 256 first, then merges them.
+// Sorts up to kMaxTriangles (key, triangle) pairs: blocks of 1024 first, then merges them.
 void sort_triangles(Capture &c, VkCommandBuffer cmd, BuildPush push) {
     c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.sorter);
     sort_pass(c, cmd, push, 0, 0);
-    for (uint32_t height = 512; height / 2 < kMaxTriangles; height *= 2) {
+    for (uint32_t height = 2048; height / 2 < kMaxTriangles; height *= 2) {
         sort_pass(c, cmd, push, 1, height);
-        for (uint32_t h = height / 2; h > 256; h /= 2) sort_pass(c, cmd, push, 2, h);
+        for (uint32_t h = height / 2; h > 1024;) {
+            const bool two = h / 2 > 1024;  // do two sizes in one pass
+            sort_pass(c, cmd, push, two ? 4 : 2, h);
+            h /= two ? 4 : 2;
+        }
         sort_pass(c, cmd, push, 3, 0);
     }
     c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.builder);

@@ -17,7 +17,7 @@ layout(push_constant) uniform Push {  // as in build.comp; here step is the mode
 } push;
 
 const uint kSortAt = 128u + 16384u * 16u + 65536u * 16u + 1572864u * 48u;  // as in capture.cpp
-const uint kBlock = 256u;
+const uint kBlock = 1024u;  // 8 KB of shared memory
 
 shared uvec2 local[kBlock];
 
@@ -30,11 +30,13 @@ uvec2 pair(uint t, uint h, bool flip) {
 }
 
 void compare_local(uint h, bool flip) {
-    uvec2 at = pair(gl_LocalInvocationIndex, h, flip);
-    uvec2 a = local[at.x], b = local[at.y];
-    if (after(a, b)) {
-        local[at.x] = b;
-        local[at.y] = a;
+    for (uint t = gl_LocalInvocationIndex; t < kBlock / 2u; t += gl_WorkGroupSize.x) {
+        uvec2 at = pair(t, h, flip);
+        uvec2 a = local[at.x], b = local[at.y];
+        if (after(a, b)) {
+            local[at.x] = b;
+            local[at.y] = a;
+        }
     }
     memoryBarrierShared();
     barrier();
@@ -56,6 +58,25 @@ void main() {
             pairs.p[at.x] = b;
             pairs.p[at.y] = a;
         }
+        return;
+    }
+    if (push.step == 4u) {  // two passes in one: blocks of push.count, then of half that
+        uint t = gl_GlobalInvocationID.x, quarter = push.count / 4u;
+        uint a = t / quarter * push.count + t % quarter;
+        if (a >= n) return;
+        uvec4 at = uvec4(a, a + quarter, a + 2u * quarter, a + 3u * quarter);
+        uvec2 v[4];
+        for (uint k = 0u; k < 4u; k++) v[k] = at[k] < n ? pairs.p[at[k]] : uvec2(0xffffffffu);
+        const uvec2 order[4] = uvec2[4](uvec2(0u, 2u), uvec2(1u, 3u), uvec2(0u, 1u), uvec2(2u, 3u));
+        for (uint k = 0u; k < 4u; k++) {
+            uvec2 x = v[order[k].x], y = v[order[k].y];
+            if (after(x, y)) {
+                v[order[k].x] = y;
+                v[order[k].y] = x;
+            }
+        }
+        for (uint k = 0u; k < 4u; k++)
+            if (at[k] < n) pairs.p[at[k]] = v[k];
         return;
     }
     uint first = gl_WorkGroupID.x * kBlock, me = gl_LocalInvocationIndex;
