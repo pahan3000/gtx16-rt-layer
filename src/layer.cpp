@@ -198,6 +198,34 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, co
     return result;
 }
 
+// Once a second, while pictures are shown: the speed of the last second and the memory use.
+void log_speed(const DeviceData &data) {
+    using Clock = std::chrono::steady_clock;
+    static std::mutex lock;
+    static Clock::time_point start, last;
+    static unsigned frames = 0;
+    static double slowest = 0;
+    std::lock_guard<std::mutex> guard(lock);
+    const Clock::time_point now = Clock::now();
+    if (start == Clock::time_point{}) {
+        start = last = now;
+        log_memory(data);
+        return;
+    }
+    const double frame = std::chrono::duration<double, std::milli>(now - last).count();
+    last = now;
+    frames++;
+    if (frame > slowest) slowest = frame;
+    const double seconds = std::chrono::duration<double>(now - start).count();
+    if (seconds < 1) return;
+    logf("speed: %.1f fps, average frame %.1f ms, slowest %.1f ms", frames / seconds,
+         seconds * 1000 / frames, slowest);
+    log_memory(data);
+    start = now;
+    frames = 0;
+    slowest = 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
     DeviceData data;
     VkDevice device = VK_NULL_HANDLE;
@@ -208,12 +236,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     }
     const VkResult result = data.present(queue, info);
     check_lost(device, data, result, "vkQueuePresentKHR");
-    // Memory use every 10 seconds, while pictures are shown.
-    static std::atomic<long long> next{0};
-    const long long now = std::chrono::duration_cast<std::chrono::seconds>(
-                              std::chrono::steady_clock::now().time_since_epoch()).count();
-    long long due = next.load();
-    if (now >= due && next.compare_exchange_strong(due, now + 10)) log_memory(data);
+    log_speed(data);
     return result;
 }
 
