@@ -124,6 +124,7 @@ struct Capture {
     std::unordered_map<VkCommandBuffer, Times> times;
     float tick = 0;  // nanoseconds per timestamp
     unsigned times_logged = 0;
+    std::chrono::steady_clock::time_point scene_timed{};
     VkPipeline builder = VK_NULL_HANDLE;  // builds the BVH on the GPU
     VkPipeline sorter = VK_NULL_HANDLE;
     VkPipelineLayout builder_layout = VK_NULL_HANDLE;
@@ -213,11 +214,16 @@ void time_end(Capture &c, VkCommandBuffer cmd, Times *t) {
                             (uint32_t)t->pieces.size() * 2 - 1);
 }
 
-// Writes the times of one command buffer's last run to the log. The first 20 only.
+// Writes the times of one command buffer's last run to the log: the first 20, and after
+// that one with a whole scene build every 2 seconds.
 void log_times(Capture &c, const Times &t) {
     const uint32_t count = (uint32_t)t.pieces.size() * 2;
     std::vector<uint64_t> at(count);
-    if (!count || c.times_logged >= 20 ||
+    unsigned scenes = 0;
+    for (Part part : t.pieces) scenes += part == kBoxes;
+    const auto now = std::chrono::steady_clock::now();
+    const bool due = scenes && now - c.scene_timed >= std::chrono::seconds(2);
+    if (!count || (c.times_logged >= 20 && !due) ||
         c.GetQueryPoolResults(c.device, t.pool, 0, count, count * 8, at.data(), 8,
                               VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
         return;
@@ -225,9 +231,10 @@ void log_times(Capture &c, const Times &t) {
     for (uint32_t i = 0; i < count; i += 2)
         ms[t.pieces[i / 2]] += double(at[i + 1] - at[i]) * c.tick / 1e6;
     c.times_logged++;
+    if (due) c.scene_timed = now;
     c.log("build times for %u triangles: driver %.2f ms, copy %.2f ms, place %.2f ms, "
-          "sort %.2f ms, boxes %.2f ms",
-          t.triangles, ms[kDriver], ms[kKeep], ms[kPlace], ms[kSort], ms[kBoxes]);
+          "sort %.2f ms, boxes %.2f ms (%u scene builds)",
+          t.triangles, ms[kDriver], ms[kKeep], ms[kPlace], ms[kSort], ms[kBoxes], scenes);
 }
 
 void report_times(Capture &c) {
