@@ -24,7 +24,7 @@ if(NOT VulkanHeaders_FOUND)
     endif()
 endif()
 
-add_library(gtx16_layer SHARED src/layer.cpp src/rayquery.cpp src/capture.cpp src/crumbs.cpp)
+add_library(gtx16_layer SHARED src/layer.cpp src/rayquery.cpp src/capture.cpp src/crumbs.cpp src/driver_rt.cpp)
 target_link_libraries(gtx16_layer PRIVATE Vulkan::Headers)
 if(WIN32)
     target_sources(gtx16_layer PRIVATE src/gtx16_layer.def)

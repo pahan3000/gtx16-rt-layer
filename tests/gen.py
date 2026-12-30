@@ -55,6 +55,8 @@ tests = {
  "shared": cs(ONE + f"s[gl_LocalInvocationIndex] = {T};\nbarrier();\nv[0].x = s[0];\n", "shared float s[8];\n"),
 }
 FR = H + "layout(set=0,binding=0) uniform accelerationStructureEXT tlas;\nlayout(location=0) out vec4 o;\n"
+tests["builtins"] = cs(ONE + "v[gl_LocalInvocationIndex].x = float(gl_WorkGroupID.x + gl_NumWorkGroups.y + "
+    "gl_LocalInvocationID.x + gl_GlobalInvocationID.y + gl_WorkGroupSize.x);\n")
 tests["fragment"] = FR + "void main() {\n" + ONE + f"o = vec4({T});\n}}\n"
 tests["vertex"] = (H + "layout(set=0,binding=0) uniform accelerationStructureEXT tlas;\nvoid main() {\n" +
                    ONE + f"gl_Position = vec4({T});\n}}\n")

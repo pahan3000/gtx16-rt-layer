@@ -1,0 +1,522 @@
+#include "driver_rt.h"
+#include "rt_spv.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#ifdef VK_EXT_descriptor_heap
+namespace {
+// One hit record for each shader table offset an object can have (64 bytes each).
+const uint32_t kRecords = 65536, kRecordSize = 64;
+const uint32_t kSlots = 4096;  // indirect sizes: used in turn
+
+#define CALLS(X) \
+    X(CreateShaderModule) X(DestroyShaderModule) X(CreateRayTracingPipelinesKHR) \
+    X(CreateComputePipelines) X(DestroyPipeline) X(GetRayTracingShaderGroupHandlesKHR) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
+    X(BindBufferMemory) X(MapMemory) X(GetBufferDeviceAddress) X(CmdBindPipeline) X(CmdDispatch) \
+    X(CmdPushDataEXT) X(CmdPipelineBarrier) X(CmdTraceRaysKHR) X(CmdTraceRaysIndirectKHR)
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceAddress address = 0;
+};
+struct Traced {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    Buffer records;  // ray generation, then miss
+    VkDeviceAddress hits = 0;
+    uint32_t size[3] = {};
+};
+struct Bound {
+    VkPipeline compute = VK_NULL_HANDLE, rays = VK_NULL_HANDLE;
+    std::vector<char> data;  // the program's push data
+};
+struct Device {
+    VkDevice handle = VK_NULL_HANDLE;
+    DriverLog log = nullptr;
+    VkPhysicalDeviceMemoryProperties memory{};
+#define FIELD(n) PFN_vk##n n = nullptr;
+    CALLS(FIELD)
+#undef FIELD
+    // The next one in line for the program's own calls.
+    PFN_vkBeginCommandBuffer begin = nullptr;
+    PFN_vkCmdBindPipeline bind = nullptr;
+    PFN_vkCmdPushDataEXT push = nullptr;
+    PFN_vkCmdDispatch dispatch = nullptr;
+    PFN_vkCmdDispatchIndirect indirect = nullptr;
+#ifdef VK_KHR_device_address_commands
+    PFN_vkCmdDispatchIndirect2KHR indirect2 = nullptr;
+#endif
+    PFN_vkCreateBuffer create_buffer = nullptr;
+    PFN_vkDestroyBuffer destroy_buffer = nullptr;
+    PFN_vkDestroyPipeline destroy_pipeline = nullptr;
+
+    VkShaderModule hit = VK_NULL_HANDLE, miss = VK_NULL_HANDLE;
+    VkPipeline groups = VK_NULL_HANDLE;
+    Buffer sizes;
+    uint32_t slot = 0;
+    // Hit tables by the handle in them: pipelines with the same handle share one.
+    std::unordered_map<std::string, Buffer> tables;
+    std::unordered_map<VkPipeline, Traced> traced;
+    std::unordered_map<VkCommandBuffer, Bound> bound;
+    std::unordered_set<VkBuffer> addressable;
+    unsigned made = 0, failed = 0;
+    unsigned long long direct = 0, from_buffer = 0, kept = 0;
+};
+
+std::mutex g_lock;  // protects everything below
+std::unordered_map<void *, Device> g_devices;
+
+void *key(const void *handle) { return *static_cast<void *const *>(handle); }
+Device *find(const void *handle) {
+    const auto found = g_devices.find(key(handle));
+    return found == g_devices.end() ? nullptr : &found->second;
+}
+
+bool make_buffer(Device &d, VkDeviceSize size, VkBufferUsageFlags usage, bool mapped, Buffer &out,
+                 void **data) {
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (d.CreateBuffer(d.handle, &info, nullptr, &out.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements need;
+    d.GetBufferMemoryRequirements(d.handle, out.buffer, &need);
+    const VkMemoryPropertyFlags want =
+        mapped ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+               : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags, need.size, 0};
+    while (allocate.memoryTypeIndex < d.memory.memoryTypeCount &&
+           (!(need.memoryTypeBits >> allocate.memoryTypeIndex & 1) ||
+            (d.memory.memoryTypes[allocate.memoryTypeIndex].propertyFlags & want) != want))
+        allocate.memoryTypeIndex++;
+    if (allocate.memoryTypeIndex == d.memory.memoryTypeCount ||
+        d.AllocateMemory(d.handle, &allocate, nullptr, &out.memory) != VK_SUCCESS ||
+        d.BindBufferMemory(d.handle, out.buffer, out.memory, 0) != VK_SUCCESS ||
+        (mapped && d.MapMemory(d.handle, out.memory, 0, size, 0, data) != VK_SUCCESS))
+        return false;
+    VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, out.buffer};
+    out.address = d.GetBufferDeviceAddress(d.handle, &address);
+    return out.address != 0;
+}
+
+void free_buffer(Device &d, Buffer &b) {
+    if (b.buffer) d.DestroyBuffer(d.handle, b.buffer, nullptr);
+    if (b.memory) d.FreeMemory(d.handle, b.memory, nullptr);
+    b = Buffer{};
+}
+
+VkShaderModule make_module(Device &d, const uint32_t *code, size_t bytes) {
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = bytes;
+    info.pCode = code;
+    VkShaderModule module = VK_NULL_HANDLE;
+    return d.CreateShaderModule(d.handle, &info, nullptr, &module) == VK_SUCCESS ? module : VK_NULL_HANDLE;
+}
+
+void barrier(const Device &d, VkCommandBuffer cmd, VkPipelineStageFlags from, VkPipelineStageFlags to) {
+    VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    memory.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    d.CmdPipelineBarrier(cmd, from, to, 0, 1, &memory, 0, nullptr, 0, nullptr);
+}
+
+// The ray tracing version of the bound compute pipeline, or null. Call with g_lock held.
+const Traced *wanted(Device &d, VkCommandBuffer cmd) {
+    const auto bound = d.bound.find(cmd);
+    if (bound == d.bound.end()) return nullptr;
+    const auto found = d.traced.find(bound->second.compute);
+    return found == d.traced.end() ? nullptr : &found->second;
+}
+
+// indirect = 0: trace x * y * z groups. Otherwise the group counts are at that address.
+void trace(Device &d, VkCommandBuffer cmd, const Traced &t, uint32_t x, uint32_t y, uint32_t z,
+           VkDeviceAddress indirect) {
+    Bound &b = d.bound[cmd];
+    static bool said = false;
+    if (!said) d.log("driver ray tracing: first dispatch traced (%s)", indirect ? "indirect" : "direct");
+    said = true;
+    VkDeviceAddress size_at = 0;
+    if (indirect) {
+        const uint32_t at = d.slot++ % kSlots * 16;
+        size_at = d.sizes.address + at;
+        struct { uint64_t from, to; uint32_t size[3]; } push{indirect, size_at, {t.size[0], t.size[1], t.size[2]}};
+        VkPushDataInfoEXT info{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+        info.data.address = &push;
+        info.data.size = 28;
+        barrier(d, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        d.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.groups);
+        d.CmdPushDataEXT(cmd, &info);
+        d.CmdDispatch(cmd, 1, 1, 1);
+        // Put the program's pipeline and push data back.
+        d.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b.compute);
+        if (!b.data.empty()) {
+            info.data.address = b.data.data();
+            info.data.size = b.data.size() & ~size_t(3);
+            d.CmdPushDataEXT(cmd, &info);
+        }
+    }
+    // The program's barriers only speak of compute shaders, so wait for everything.
+    barrier(d, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+    d.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, t.pipeline);
+    const VkStridedDeviceAddressRegionKHR raygen{t.records.address, kRecordSize, kRecordSize},
+        miss{t.records.address + kRecordSize, kRecordSize, kRecordSize},
+        hit{t.hits, kRecordSize, VkDeviceSize(kRecords) * kRecordSize}, none{};
+    if (indirect)
+        d.CmdTraceRaysIndirectKHR(cmd, &raygen, &miss, &hit, &none, size_at);
+    else
+        d.CmdTraceRaysKHR(cmd, &raygen, &miss, &hit, &none, x * t.size[0], y * t.size[1], z * t.size[2]);
+    barrier(d, cmd, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    if (b.rays) d.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, b.rays);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
+    PFN_vkBeginCommandBuffer next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(cmd);
+        d.bound.erase(cmd);
+        next = d.begin;
+    }
+    return next(cmd, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    PFN_vkCmdBindPipeline next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(cmd);
+        if (point == VK_PIPELINE_BIND_POINT_COMPUTE) d.bound[cmd].compute = pipeline;
+        if (point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) d.bound[cmd].rays = pipeline;
+        next = d.bind;
+    }
+    next(cmd, point, pipeline);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer cmd, const VkPushDataInfoEXT *info) {
+    PFN_vkCmdPushDataEXT next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(cmd);
+        std::vector<char> &data = d.bound[cmd].data;
+        if (data.size() < info->offset + info->data.size) data.resize(info->offset + info->data.size);
+        std::memcpy(data.data() + info->offset, info->data.address, info->data.size);
+        next = d.push;
+    }
+    next(cmd, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
+    PFN_vkCmdDispatch next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(cmd);
+        if (const Traced *t = wanted(d, cmd)) {
+            d.direct++;
+            trace(d, cmd, *t, x, y, z, 0);
+            return;
+        }
+        next = d.dispatch;
+    }
+    next(cmd, x, y, z);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize at) {
+    PFN_vkCmdDispatchIndirect next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(cmd);
+        if (const Traced *t = wanted(d, cmd)) {
+            if (d.addressable.count(buffer)) {
+                VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
+                d.from_buffer++;
+                trace(d, cmd, *t, 0, 0, 0, d.GetBufferDeviceAddress(d.handle, &info) + at);
+                return;
+            }
+            d.kept++;
+        }
+        next = d.indirect;
+    }
+    next(cmd, buffer, at);
+}
+
+#ifdef VK_KHR_device_address_commands
+VKAPI_ATTR void VKAPI_CALL CmdDispatchIndirect2KHR(VkCommandBuffer cmd, const VkDispatchIndirect2InfoKHR *info) {
+    PFN_vkCmdDispatchIndirect2KHR next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(cmd);
+        if (const Traced *t = wanted(d, cmd)) {
+            d.from_buffer++;
+            trace(d, cmd, *t, 0, 0, 0, info->addressRange.address);
+            return;
+        }
+        next = d.indirect2;
+    }
+    next(cmd, info);
+}
+#endif
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateBuffer(VkDevice device, const VkBufferCreateInfo *info,
+                                            const VkAllocationCallbacks *alloc, VkBuffer *out) {
+    PFN_vkCreateBuffer next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        next = find(device)->create_buffer;
+    }
+    const VkResult result = next(device, info, alloc, out);
+    VkBufferUsageFlags2 usage = info->usage;
+    for (auto *s = (const VkBaseInStructure *)info->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO)
+            usage = ((const VkBufferUsageFlags2CreateInfo *)s)->usage;
+    if (result == VK_SUCCESS && (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) &&
+        (usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) {
+        std::lock_guard<std::mutex> guard(g_lock);
+        find(device)->addressable.insert(*out);
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *alloc) {
+    PFN_vkDestroyBuffer next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(device);
+        d.addressable.erase(buffer);
+        next = d.destroy_buffer;
+    }
+    next(device, buffer, alloc);
+}
+
+VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *alloc) {
+    PFN_vkDestroyPipeline next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        Device &d = *find(device);
+        const auto found = d.traced.find(pipeline);
+        if (found != d.traced.end()) {
+            d.DestroyPipeline(device, found->second.pipeline, nullptr);
+            free_buffer(d, found->second.records);
+            d.traced.erase(found);
+        }
+        next = d.destroy_pipeline;
+    }
+    next(device, pipeline, alloc);
+}
+}  // namespace
+
+bool drv_features(const VkDeviceCreateInfo &info) {
+    const char *on = std::getenv("GTX16_DRIVER_RT");
+    const char *skip = std::getenv("GTX16_SKIP_DRIVER");  // the driver then has no scene to search
+    if ((on && *on == '0') || (skip && *skip == '1')) return false;
+    for (auto *s = (VkBaseOutStructure *)info.pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR) {
+            auto *f = (VkPhysicalDeviceRayTracingPipelineFeaturesKHR *)s;
+            f->rayTracingPipeline = VK_TRUE;
+            f->rayTracingPipelineTraceRaysIndirect = VK_TRUE;
+            return true;
+        }
+    return false;
+}
+
+void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
+                const VkPhysicalDeviceMemoryProperties &memory, DriverLog log) {
+    Device d;
+    d.handle = device;
+    d.log = log;
+    d.memory = memory;
+    bool ok = true;
+#define LOAD(n) ok &= (d.n = (PFN_vk##n)gdpa(device, "vk" #n)) != nullptr;
+    CALLS(LOAD)
+#undef LOAD
+    if (!ok) {
+        log("driver ray tracing: off (no descriptor heap or a function is missing)");
+        return;
+    }
+    d.hit = make_module(d, kHitSpv, sizeof(kHitSpv));
+    d.miss = make_module(d, kMissSpv, sizeof(kMissSpv));
+    // The small compute shader for indirect sizes.
+    VkPipelineCreateFlags2CreateInfo flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+    flags.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &flags};
+    info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = make_module(d, kGroupsSpv, sizeof(kGroupsSpv));
+    info.stage.pName = "main";
+    void *unused;
+    ok = d.hit && d.miss && info.stage.module &&
+         d.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &d.groups) == VK_SUCCESS &&
+         make_buffer(d, kSlots * 16, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, d.sizes, &unused);
+    if (info.stage.module) d.DestroyShaderModule(device, info.stage.module, nullptr);
+    if (!ok) {
+        log("driver ray tracing: off (could not make its helpers)");
+        return;
+    }
+    log("driver ray tracing: on");
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_devices[key(device)] = std::move(d);
+}
+
+void drv_destroy(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    Device *d = find(device);
+    if (!d) return;
+    for (auto &t : d->traced) {
+        d->DestroyPipeline(device, t.second.pipeline, nullptr);
+        free_buffer(*d, t.second.records);
+    }
+    for (auto &t : d->tables) free_buffer(*d, t.second);
+    free_buffer(*d, d->sizes);
+    d->DestroyPipeline(device, d->groups, nullptr);
+    d->DestroyShaderModule(device, d->hit, nullptr);
+    d->DestroyShaderModule(device, d->miss, nullptr);
+    g_devices.erase(key(device));
+}
+
+bool drv_on(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return find(device) != nullptr;
+}
+
+void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCreateInfo &info,
+                  const std::vector<uint32_t> &code, const uint32_t size[3]) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    Device *d = find(device);
+    if (!d) return;
+    // Only pipelines that use the descriptor heap: push data and heaps then work for both.
+    bool heap = false;
+    for (auto *s = (const VkBaseInStructure *)info.pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO)
+            heap = ((const VkPipelineCreateFlags2CreateInfo *)s)->flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+    if (!heap) {
+        d->log("driver ray tracing: a pipeline without the descriptor heap keeps our search");
+        return;
+    }
+    VkShaderModule raygen = make_module(*d, code.data(), code.size() * 4);
+    if (!raygen) return;
+    VkPipelineShaderStageCreateInfo stages[3];
+    stages[0] = info.stage;
+    stages[0].stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    stages[0].module = raygen;
+    stages[0].flags = 0;
+    // Keep only where the bindings come from: a ray generation shader has no group size.
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping;
+    stages[0].pNext = nullptr;
+    for (auto *s = (const VkBaseInStructure *)info.stage.pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) {
+            mapping = *(const VkShaderDescriptorSetAndBindingMappingInfoEXT *)s;
+            mapping.pNext = nullptr;
+            stages[0].pNext = &mapping;
+        }
+    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stages[1].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
+    stages[1].module = d->miss;
+    stages[1].pName = "main";
+    stages[2] = stages[1];
+    stages[2].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+    stages[2].module = d->hit;
+    VkRayTracingShaderGroupCreateInfoKHR groups[3];
+    for (uint32_t k = 0; k < 3; k++) {
+        groups[k] = {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+        groups[k].type = k < 2 ? VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+                               : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+        groups[k].generalShader = k < 2 ? k : VK_SHADER_UNUSED_KHR;
+        groups[k].closestHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : k;
+        groups[k].anyHitShader = groups[k].intersectionShader = VK_SHADER_UNUSED_KHR;
+    }
+    VkPipelineCreateFlags2CreateInfo flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+    flags.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+    VkRayTracingPipelineCreateInfoKHR create{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, &flags};
+    create.stageCount = create.groupCount = 3;
+    create.pStages = stages;
+    create.pGroups = groups;
+    create.maxPipelineRayRecursionDepth = 1;
+    Traced t;
+    std::memcpy(t.size, size, sizeof(t.size));
+    unsigned char handles[3 * 32];
+    void *data = nullptr;
+    bool ok = d->CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &create, nullptr,
+                                              &t.pipeline) == VK_SUCCESS &&
+              d->GetRayTracingShaderGroupHandlesKHR(device, t.pipeline, 0, 3, sizeof(handles), handles) == VK_SUCCESS &&
+              make_buffer(*d, 2 * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true, t.records, &data);
+    d->DestroyShaderModule(device, raygen, nullptr);
+    if (ok) {
+        std::memcpy(data, handles, 32);
+        std::memcpy((char *)data + kRecordSize, handles + 32, 32);
+        const std::string hit((const char *)handles + 64, 32);
+        Buffer &table = d->tables[hit];
+        if (!table.address) {
+            void *records = nullptr;
+            ok = make_buffer(*d, VkDeviceSize(kRecords) * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR,
+                             true, table, &records);
+            for (uint32_t k = 0; ok && k < kRecords; k++) {
+                char *record = (char *)records + size_t(k) * kRecordSize;
+                std::memcpy(record, hit.data(), 32);
+                std::memcpy(record + 32, &k, 4);
+            }
+        }
+        t.hits = table.address;
+    }
+    if (!ok) {
+        d->failed++;
+        d->log("driver ray tracing: a pipeline FAILED, it keeps our search (%u so far)", d->failed);
+        if (t.pipeline) d->DestroyPipeline(device, t.pipeline, nullptr);
+        free_buffer(*d, t.records);
+        return;
+    }
+    d->traced[compute] = t;
+    if (++d->made <= 5 || d->made % 20 == 0) d->log("driver ray tracing: %u pipelines made", d->made);
+}
+
+PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunction below) {
+    if (!below) return below;
+    std::lock_guard<std::mutex> guard(g_lock);
+    Device *d = find(device);
+    if (!d) return below;
+#define TRACK(fn, field)                  \
+    if (!std::strcmp(name, "vk" #fn)) {   \
+        d->field = (PFN_vk##fn)below;     \
+        return (PFN_vkVoidFunction)fn;    \
+    }
+    TRACK(BeginCommandBuffer, begin)
+    TRACK(CmdBindPipeline, bind)
+    TRACK(CmdPushDataEXT, push)
+    TRACK(CmdDispatch, dispatch)
+    TRACK(CmdDispatchIndirect, indirect)
+#ifdef VK_KHR_device_address_commands
+    TRACK(CmdDispatchIndirect2KHR, indirect2)
+#endif
+    TRACK(CreateBuffer, create_buffer)
+    TRACK(DestroyBuffer, destroy_buffer)
+    TRACK(DestroyPipeline, destroy_pipeline)
+#undef TRACK
+    return below;
+}
+
+void drv_report() {
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (auto &entry : g_devices) {
+        Device &d = entry.second;
+        if (!d.direct && !d.from_buffer && !d.kept) continue;
+        d.log("driver ray tracing: %llu direct and %llu indirect dispatches traced, %llu kept our search",
+              d.direct, d.from_buffer, d.kept);
+        d.direct = d.from_buffer = d.kept = 0;
+    }
+}
+#else  // old Vulkan headers: this path is left out
+bool drv_features(const VkDeviceCreateInfo &) { return false; }
+void drv_device(VkDevice, VkPhysicalDevice, PFN_vkGetDeviceProcAddr, const VkPhysicalDeviceMemoryProperties &, DriverLog) {}
+void drv_destroy(VkDevice) {}
+bool drv_on(VkDevice) { return false; }
+void drv_pipeline(VkDevice, VkPipeline, const VkComputePipelineCreateInfo &, const std::vector<uint32_t> &, const uint32_t *) {}
+PFN_vkVoidFunction drv_hook(VkDevice, const char *, PFN_vkVoidFunction below) { return below; }
+void drv_report() {}
+#endif

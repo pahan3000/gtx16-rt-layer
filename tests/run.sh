@@ -26,6 +26,17 @@ for src in out/*.comp out/*.frag out/*.vert out/*.rgen out/*.rchit; do
                 echo "FAIL $src $kind $mode: $(echo "$log" | head -3)"; fail=1
             fi
         done
+        # moved to the driver's ray tracing: only compute shaders, without shared memory
+        case "$src" in
+        *.comp)
+            case "$src" in */shared.comp|*/spec_const.comp) continue;; esac
+            count=$((count + 1))
+            out/rewrite "$spv" "$spv.raygen" raygen; r=$?
+            if [ $r != 0 ]; then echo "FAIL $src $kind raygen: rewriter $r"; fail=1
+            elif ! log=$(spirv-val --target-env $env "$spv.raygen" 2>&1); then
+                echo "FAIL $src $kind raygen: $(echo "$log" | head -3)"; fail=1
+            fi;;
+        esac
     done
 done
 echo "$count checks done"

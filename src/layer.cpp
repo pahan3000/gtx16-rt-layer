@@ -4,6 +4,7 @@
 
 #include "capture.h"
 #include "crumbs.h"
+#include "driver_rt.h"
 #include "rayquery.h"
 
 #include <atomic>
@@ -283,6 +284,7 @@ void log_speed(const DeviceData &data) {
          seconds * 1000 / frames, slowest);
     log_memory(data);
     capture_report(data.capture);
+    drv_report();
     crumbs_report();
     start = now;
     frames = 0;
@@ -398,6 +400,27 @@ std::vector<PushScene> pushed_scenes(const VkPipelineShaderStageCreateInfo &stag
     return found;
 }
 
+// The ray generation version of a compute shader, if it can be moved to the driver's ray
+// tracing. Made from the program's own code, so call it before the stage is changed.
+bool raygen_code(VkDevice device, uint64_t scene, const VkPipelineShaderStageCreateInfo &stage,
+                 std::vector<uint32_t> &out, uint32_t size[3]) {
+    std::vector<uint32_t> original;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const auto found = g_ray_code.find(stage.module);
+        if (stage.module && found != g_ray_code.end()) original = found->second;
+    }
+    for (auto *s = (const VkBaseInStructure *)stage.pNext; s && original.empty(); s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            auto *info = (const VkShaderModuleCreateInfo *)s;
+            original.assign(info->pCode, info->pCode + info->codeSize / 4);
+        }
+    const uint32_t traits = ray_query_traits(original.data(), original.size() * 4);
+    if (!traits || (traits & (kNotCompute | kSharedMemory | kGroupBarrier | kWaveOps))) return false;
+    return remove_ray_query(original.data(), original.size() * 4, out, scene, pushed_scenes(stage), true) &&
+           make_raygen(out, size);
+}
+
 // Some programs put the shader code inside the pipeline instead of a shader module.
 // This swaps in the new code for one call and puts the old code back afterwards.
 struct InlineShaders {
@@ -473,11 +496,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     std::vector<uint32_t> traits(count);
     for (uint32_t i = 0; i < count; i++) names[i] = "compute " + crumbs_stage(infos[i].stage);
     for (uint32_t i = 0; i < count; i++) traits[i] = stage_traits(infos[i].stage);
+    std::vector<std::vector<uint32_t>> raygen(count);
+    std::vector<uint32_t> sizes(count * 3);
+    if (data.fake && data.scene && drv_on(device))
+        for (uint32_t i = 0; i < count; i++)
+            if (!raygen_code(device, data.scene, infos[i].stage, raygen[i], &sizes[i * 3])) raygen[i].clear();
     InlineShaders shaders;
     if (data.fake)
         for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.scene, infos[i].stage);
     const VkResult result = data.create_compute(device, cache, count, infos, alloc, out);
     for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i], traits[i]);
+    for (uint32_t i = 0; result >= 0 && i < count; i++)
+        if (out[i] && !raygen[i].empty()) drv_pipeline(device, out[i], infos[i], raygen[i], &sizes[i * 3]);
     check_pipeline(device, data, result, "compute");
     return result;
 }
@@ -732,6 +762,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
         }
     }
 
+    const bool driver = fake && triangle_mode() && drv_features(changed);
     VkResult result = create(gpu, &changed, alloc, out);
     if (flag) *flag = old;
     if (before) before->pNext = removed;  // give the program its list back
@@ -785,6 +816,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             data.scene = capture_address(data.capture);
         }
         if (!data.scene) logf("could not make the scene buffer: every ray misses");
+        if (data.scene && driver) drv_device(*out, gpu, gdpa, memory, logf);
     }
     std::lock_guard<std::mutex> guard(g_lock);
     start_watch(*out, data);
@@ -804,6 +836,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
          data.ray_query_shaders);
     log_memory(data);
     stop_watch(data);
+    drv_destroy(device);
     capture_destroy(data.capture);
     crumbs_forget_device(device);
     data.destroy(device, alloc);
@@ -987,7 +1020,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     // Crash tracking goes on top of the scene capture, or straight on the driver.
     PFN_vkVoidFunction below = next(device, wanted);
     if (hook && below) below = hook;
-    const PFN_vkVoidFunction tracked = crumbs_hook(device, wanted, below);
+    const PFN_vkVoidFunction ours = drv_hook(device, wanted, below);
+    const PFN_vkVoidFunction tracked = crumbs_hook(device, wanted, ours);
     if (tracked != below) return tracked;
     if (hook) return below;
     HOOK("vkGetDeviceQueue", GetDeviceQueue);

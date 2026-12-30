@@ -1,7 +1,9 @@
 #include "rayquery.h"
 
+#include "rt_lib.h"
 #include "trace_lib.h"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <set>
@@ -35,7 +37,20 @@ bool is_getter(uint32_t op) {
 }
 
 // Types that may only be declared once in a shader.
-bool is_unique_type(uint32_t op) { return (op >= OpTypeVoid && op <= OpTypeVector) || op == OpTypeFunction; }
+bool is_unique_type(uint32_t op) {
+    return (op >= OpTypeVoid && op <= OpTypeVector) || op == OpTypeFunction ||
+           op == OpTypeAccelerationStructure;
+}
+
+// The code that is added to the shader: our own search (trace.comp) or the driver's (rt/query.comp).
+struct Library {
+    uint32_t bound, ext, start, proceed, confirm, end, query_type;
+    const uint32_t *params, *notes, *globals, *body;
+    size_t notes_size, globals_size, body_size;
+};
+#define LIBRARY(p) {p##Bound, p##Ext, p##Start, p##Proceed, p##Confirm, p##End, p##QueryType, \
+    p##Params, p##Notes, p##Globals, p##Body, sizeof(p##Notes) / 4, sizeof(p##Globals) / 4, sizeof(p##Body) / 4}
+const Library kOwnSearch = LIBRARY(kLib), kDriverSearch = LIBRARY(kRt);
 
 std::string text_of(const uint32_t *words, uint32_t count) {
     const char *s = reinterpret_cast<const char *>(words);
@@ -65,7 +80,8 @@ void emit_text(Words &to, uint32_t op, const uint32_t *id, const char *text) {
 }  // namespace
 
 bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
-                      uint64_t scene, const std::vector<PushScene> &pushed) {
+                      uint64_t scene, const std::vector<PushScene> &pushed, bool driver) {
+    const Library &lib = driver ? kDriverSearch : kOwnSearch;
     const bool triangle = scene != 0;
     const size_t words = bytes / 4;
     if (!code || words < 5 || code[0] != 0x07230203u) return false;
@@ -167,13 +183,13 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     const bool new_ext = triangle && !ext_id;
     if (triangle) {
         lib_base = bound;
-        bound += kLibBound;
+        bound += lib.bound;
         auto id = [&](uint32_t lib_id) {
             auto found = moved.find(lib_id);
             return found != moved.end() ? found->second : lib_base + lib_id;
         };
-        if (ext_id) moved[kLibExt] = ext_id;
-        if (query_id) moved[kLibQueryType] = query_id;  // the program's query is our struct
+        if (ext_id) moved[lib.ext] = ext_id;
+        if (query_id) moved[lib.query_type] = query_id;  // the program's query is our struct
         auto copy_lib = [&](const uint32_t *table, size_t size, bool globals) {
             for (size_t i = 0; i < size;) {
                 const uint32_t mask = table[i++], count = table[i] >> 16, op = table[i] & 0xffff;
@@ -202,10 +218,10 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                 }
             }
         };
-        copy_lib(kLibNotes, sizeof(kLibNotes) / 4, false);
+        copy_lib(lib.notes, lib.notes_size, false);
         lib_notes.swap(lib_body);
-        copy_lib(kLibGlobals, sizeof(kLibGlobals) / 4, true);
-        copy_lib(kLibBody, sizeof(kLibBody) / 4, false);
+        copy_lib(lib.globals, lib.globals_size, true);
+        copy_lib(lib.body, lib.body_size, false);
         auto type_of = [&](Words key) {
             uint32_t &found = types[key];
             if (!found) {
@@ -253,7 +269,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         }
         if (new_ext && !import_added && op != OpCapability && op != OpExtension &&
             op != OpExtInstImport) {
-            const uint32_t id = lib_base + kLibExt;
+            const uint32_t id = lib_base + lib.ext;
             emit_text(head, OpExtInstImport, &id, "GLSL.std.450");
             import_added = true;
         }
@@ -283,7 +299,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             keep();
             for (int k = 0; k < 8; k++) {
                 vars[k] = bound++;
-                emit(to, OpVariable, {lib_base + kLibParams[k], vars[k], 7 /* Function */});
+                emit(to, OpVariable, {lib_base + lib.params[k], vars[k], 7 /* Function */});
             }
             need_vars = false;
         } else if (op == OpLoad && count >= 4 && scenes.count(w[2])) {
@@ -404,7 +420,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             }
             emit(to, OpStore, {vars[7], value});
             const uint32_t none = bound++, state = bound++;
-            emit(to, OpFunctionCall, {void_type, none, lib_base + kLibStart, vars[0], vars[1],
+            emit(to, OpFunctionCall, {void_type, none, lib_base + lib.start, vars[0], vars[1],
                                       vars[2], vars[3], vars[4], vars[5], vars[6], vars[7]});
             emit(to, OpLoad, {query_type, state, vars[0]});
             emit(to, OpStore, {w[1], state});
@@ -414,7 +430,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             const uint32_t before = bound++, state = bound++, result = proceed ? w[2] : bound++;
             emit(to, OpLoad, {query_type, before, query});
             emit(to, OpStore, {vars[0], before});
-            const uint32_t function = proceed ? kLibProceed : op == OpConfirm ? kLibConfirm : kLibEnd;
+            const uint32_t function = proceed ? lib.proceed : op == OpConfirm ? lib.confirm : lib.end;
             emit(to, OpFunctionCall,
                  {proceed ? bool_type : void_type, result, lib_base + function, vars[0]});
             emit(to, OpLoad, {query_type, state, vars[0]});
@@ -523,6 +539,158 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     for (const Words *part : {&hoisted, &lib_types, &lib_globals, &rest, &constants, &body, &lib_body})
         notes.insert(notes.end(), part->begin(), part->end());
     out = std::move(notes);
+    return true;
+}
+
+bool make_raygen(std::vector<uint32_t> &code, uint32_t size[3]) {
+    enum : uint32_t { OpEntryPoint = 15, OpExecutionMode = 16, OpTypePointer = 32, OpExecutionModeId = 331,
+                      Input = 1, Private = 6, Payload = 5338, BuiltIn = 11,
+                      NumGroups = 24, GroupSize = 25, GroupId = 26, LocalId = 27, GlobalId = 28,
+                      LocalIndex = 29, LaunchId = 5319, LaunchSize = 5320 };
+    if (code.size() < 5) return false;
+    std::unordered_map<uint32_t, uint32_t> builtins, numbers, pointee;  // variable -> built-in
+    std::unordered_map<uint32_t, Words> composites;
+    std::vector<uint32_t> inputs, payloads;
+    std::map<Words, uint32_t> types;
+    uint32_t entries = 0, entry = 0, size_constant = 0, ids[3] = {};
+    size_t first_function = 0;
+    size[0] = size[1] = size[2] = 0;
+    for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+        const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
+        if (!count || i + count > code.size()) return false;
+        const uint32_t *w = code.data() + i;
+        if (op == OpEntryPoint) entries++, entry = w[2];
+        if (op == OpExecutionMode && count == 6 && w[2] == 17 /* LocalSize */) std::copy(w + 3, w + 6, size);
+        if (op == OpExecutionModeId && count == 6 && w[2] == 38 /* LocalSizeId */) std::copy(w + 3, w + 6, ids);
+        if (op == OpDecorate && count == 4 && w[2] == BuiltIn) {
+            if (w[3] == GroupSize) size_constant = w[1];
+            else builtins[w[1]] = w[3];
+        }
+        if (op == OpConstant && count == 4) numbers[w[2]] = w[3];
+        if (op == 44 /* OpConstantComposite */ && count == 6) composites[w[2]] = Words(w + 3, w + 6);
+        if (is_unique_type(op)) {
+            Words k{op};
+            k.insert(k.end(), w + 2, w + count);
+            types[k] = w[1];
+        }
+        if (op == OpTypePointer) pointee[w[1]] = w[3];
+        if (op == OpVariable && !first_function) {
+            if (w[3] == Input) inputs.push_back(w[2]);
+            if (w[3] == Payload) payloads.push_back(w[2]);
+        }
+        if (op == OpFunction && !first_function) first_function = i;
+    }
+    if (entries != 1 || !first_function) return false;
+    // A size given as constants. Specialisation constants are not supported.
+    if (ids[0])
+        for (int k = 0; k < 3; k++) size[k] = numbers[ids[k]];
+    if (size_constant)
+        for (int k = 0; k < 3; k++) size[k] = composites[size_constant].size() ? numbers[composites[size_constant][k]] : 0;
+    if (!size[0] || !size[1] || !size[2]) return false;
+    // Ray generation shaders only know their own number; the others are worked out from it.
+    for (uint32_t id : inputs) {
+        const auto b = builtins.find(id);
+        if (b == builtins.end() || (b->second != NumGroups && (b->second < GroupId || b->second > LocalIndex)))
+            return false;
+    }
+
+    uint32_t bound = code[3];
+    Words types_added, start;
+    auto type = [&](Words key) {
+        uint32_t &found = types[key];
+        if (!found) {
+            found = bound++;
+            types_added.push_back(uint32_t(key.size() + 1) << 16 | key[0]);
+            types_added.push_back(found);
+            types_added.insert(types_added.end(), key.begin() + 1, key.end());
+        }
+        return found;
+    };
+    auto value = [&](uint32_t op, uint32_t type_id, std::initializer_list<uint32_t> args) {
+        const uint32_t id = bound++;
+        start.push_back(uint32_t(args.size() + 3) << 16 | op);
+        start.insert(start.end(), {type_id, id});
+        start.insert(start.end(), args);
+        return id;
+    };
+    const uint32_t u32 = type({OpTypeInt, 32, 0}), uvec3 = type({OpTypeVector, u32, 3});
+    uint32_t launch_id = 0, launch_size = 0, local_size = 0;
+    Words new_inputs, new_notes, loads;
+    if (!inputs.empty()) {
+        const uint32_t pointer = bound++;
+        emit(types_added, OpTypePointer, {pointer, Input, uvec3});
+        launch_id = bound++;
+        launch_size = bound++;
+        emit(types_added, OpVariable, {pointer, launch_id, Input});
+        emit(types_added, OpVariable, {pointer, launch_size, Input});
+        emit(new_notes, OpDecorate, {launch_id, BuiltIn, LaunchId});
+        emit(new_notes, OpDecorate, {launch_size, BuiltIn, LaunchSize});
+        uint32_t parts[3];
+        for (int k = 0; k < 3; k++) {
+            parts[k] = bound++;
+            emit(types_added, OpConstant, {u32, parts[k], size[k]});
+        }
+        local_size = bound++;
+        emit(types_added, 44, {uvec3, local_size, parts[0], parts[1], parts[2]});
+        const uint32_t at = value(OpLoad, uvec3, {launch_id}), all = value(OpLoad, uvec3, {launch_size});
+        const uint32_t local = value(137 /* OpUMod */, uvec3, {at, local_size});
+        for (uint32_t id : inputs) {
+            uint32_t result = 0;
+            switch (builtins[id]) {
+            case GlobalId: result = at; break;
+            case LocalId: result = local; break;
+            case GroupId: result = value(134 /* OpUDiv */, uvec3, {at, local_size}); break;
+            case NumGroups: result = value(134, uvec3, {all, local_size}); break;
+            case LocalIndex: {
+                const uint32_t x = value(OpCompositeExtract, u32, {local, 0}),
+                               y = value(OpCompositeExtract, u32, {local, 1}),
+                               z = value(OpCompositeExtract, u32, {local, 2});
+                const uint32_t plane = value(132 /* OpIMul */, u32, {z, parts[1]});
+                const uint32_t rows = value(OpIAdd, u32, {y, plane});
+                const uint32_t wide = value(132, u32, {rows, parts[0]});
+                result = value(OpIAdd, u32, {x, wide});
+                break;
+            }
+            }
+            emit(start, OpStore, {id, result});
+        }
+    }
+
+    Words out(code.begin(), code.begin() + 5);
+    bool in_entry = false, waiting = false, noted = false, filled = false;
+    for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+        const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
+        Words w(code.begin() + i, code.begin() + i + count);
+        if (i == first_function) out.insert(out.end(), types_added.begin(), types_added.end());
+        if (!noted && (op == OpDecorate || op == 72 || (op >= OpTypeVoid && op <= 52))) {
+            out.insert(out.end(), new_notes.begin(), new_notes.end());
+            noted = true;
+        }
+        // No group size. Other modes (how numbers are rounded) stay.
+        if ((op == OpExecutionMode && w[2] == 17) || (op == OpExecutionModeId && w[2] == 38)) continue;
+        if (op == OpDecorate && count == 4 && w[2] == BuiltIn) continue;  // ordinary variables now
+        if (op == OpEntryPoint) {
+            w[1] = 5313;  // RayGenerationKHR
+            for (uint32_t id : payloads)
+                if (std::find(w.begin() + 3, w.end(), id) == w.end()) w.push_back(id);
+            if (launch_id) w.insert(w.end(), {launch_id, launch_size});
+            w[0] = uint32_t(w.size()) << 16 | op;
+        }
+        // The old inputs become private variables. Every input pointer pointed at one of them.
+        if (op == OpTypePointer && w[2] == Input) w[2] = Private;
+        if (op == OpVariable && count >= 4 && w[3] == Input) w[3] = Private;
+        if (op == OpFunction) in_entry = w[2] == entry;
+        if (in_entry && op == OpLabel && !filled) waiting = true;
+        // Fill them in after the entry function's variables.
+        if (waiting && op != OpLabel && op != OpVariable) {
+            out.insert(out.end(), start.begin(), start.end());
+            waiting = false;
+            filled = true;
+        }
+        out.insert(out.end(), w.begin(), w.end());
+    }
+    out[3] = bound;
+    code = std::move(out);
     return true;
 }
 

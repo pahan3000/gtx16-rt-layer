@@ -1,0 +1,21 @@
+// Runs the game's ray query compute shaders as ray generation shaders, so that the driver's
+// own ray tracing does the search. What cannot be moved keeps using our search.
+#pragma once
+#include "rayquery.h"
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
+
+using DriverLog = void (*)(const char *, ...);
+
+// Before vkCreateDevice: turns on the features we need. False: the program did not ask for
+// ray tracing pipelines, so this path stays off. GTX16_DRIVER_RT=0 also turns it off.
+bool drv_features(const VkDeviceCreateInfo &info);
+void drv_device(VkDevice device, VkPhysicalDevice gpu, PFN_vkGetDeviceProcAddr gdpa,
+                const VkPhysicalDeviceMemoryProperties &memory, DriverLog log);
+void drv_destroy(VkDevice device);
+bool drv_on(VkDevice device);
+// Makes the ray tracing version of a compute pipeline. code: already made by make_raygen.
+void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCreateInfo &info,
+                  const std::vector<uint32_t> &code, const uint32_t size[3]);
+PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunction below);
+void drv_report();

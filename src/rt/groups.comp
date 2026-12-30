@@ -1,0 +1,14 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// An indirect dispatch counts groups, an indirect trace counts rays: multiply.
+// Made into src/rt_spv.h by scripts/make_rt.py.
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Three { uint x, y, z; };
+layout(push_constant) uniform Push { uvec2 from, to; uint sx, sy, sz; };
+void main() {
+    Three a = Three(from), b = Three(to);
+    b.x = a.x * sx;
+    b.y = a.y * sy;
+    b.z = a.z * sz;
+}

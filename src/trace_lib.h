@@ -1,4 +1,4 @@
-// Made from trace.comp by scripts/make_trace.py. Do not edit.
+// Made from src/trace.comp by scripts/make_trace.py. Do not edit.
 // Each instruction: a mask of the words that are ids, then its words.
 #pragma once
 #include <cstdint>

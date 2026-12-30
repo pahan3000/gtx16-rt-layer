@@ -15,7 +15,11 @@ struct PushScene {
     uint32_t heap_offset = 0, stride = 0;
 };
 bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
-                      uint64_t scene = 0, const std::vector<PushScene> &pushed = {});
+                      uint64_t scene = 0, const std::vector<PushScene> &pushed = {}, bool driver = false);
+
+// Turns a compute shader, already rewritten with driver = true, into a ray generation shader.
+// size: its group size, to work out how many rays a dispatch starts. False: cannot be moved.
+bool make_raygen(std::vector<uint32_t> &code, uint32_t size[3]);
 
 // Could a ray query shader be moved to the driver's own ray tracing (a ray generation
 // shader)? 0: it does not use ray query. Otherwise kRayQueryUsed plus what stands out.
