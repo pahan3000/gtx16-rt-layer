@@ -297,23 +297,75 @@ void make_node(uint me) {
     int left = min(i, other) == middle ? leaves - 1 + middle : middle;
     int right = max(i, other) == middle + 1 ? leaves + middle : middle + 1;
     // w: the left child, and (below 0, which marks an inner node) the right child.
-    // The box is filled in later from the children, by merge_node.
-    scene.v[1u + me * 2u] = vec4(vec3(1e30), float(left));
-    scene.v[2u + me * 2u] = vec4(vec3(-1e30), -float(right));
+    // The box is filled in later, by node_box. Until then it holds the node's first and
+    // last leaf.
+    scene.v[1u + me * 2u] = vec4(float(min(i, other)), 0.0, 0.0, float(left));
+    scene.v[2u + me * 2u] = vec4(float(max(i, other)), 0.0, 0.0, -float(right));
 }
 
-// The box around two children. Run once per level of the tree, so boxes move up to the top.
-void merge_node(uint me) {
-    if (me >= Records(push.work).v[1].w) return;
+// A node holds a run of neighbouring leaves, so its box is the box around that run. To make
+// this quick, there are first boxes around every 8 leaves, then around every 8 of those,
+// and so on: one pass for each size (push.objects says which). No thread reads what another
+// writes in the same pass, so the order in which the card runs them does not matter.
+// The sorted list is not needed any more, so these boxes go there.
+
+// The corners of box `at`: of leaf `at` for level 0, else of a group of 8^level leaves.
+void read_box(uint level, uint start, uint index, uint leaves, inout vec3 lo, inout vec3 hi) {
+    if (level == 0u) {
+        Vectors scene = Vectors(push.scene);
+        uint node = leaves - 1u + index;
+        lo = min(lo, scene.v[1u + node * 2u].xyz);
+        hi = max(hi, scene.v[2u + node * 2u].xyz);
+    } else {
+        Vectors groups = Vectors(at(push.work, kSortAt));
+        lo = min(lo, groups.v[(start + index) * 2u].xyz);
+        hi = max(hi, groups.v[(start + index) * 2u + 1u].xyz);
+    }
+}
+
+void group_boxes(uint me) {
+    Records sizes = Records(push.work);
+    uint leaves = (sizes.v[0].w + kLeaf - 1u) / kLeaf;
+    uint below = leaves, start = 0u, from = 0u;  // of the level under this one
+    for (uint level = 1u; level < push.objects; level++) {
+        from = start;
+        if (level > 1u) start += below;
+        below = (below + 7u) / 8u;
+    }
+    if (below <= 8u) return;  // the level under this one is small enough to read directly
+    uint count = (below + 7u) / 8u;
+    if (me >= count) return;
+    uint to = push.objects == 1u ? 0u : start + below;
+    vec3 lo = vec3(1e30), hi = vec3(-1e30);
+    for (uint k = me * 8u; k < min(me * 8u + 8u, below); k++)
+        read_box(push.objects - 1u, start, k, leaves, lo, hi);
+    Vectors groups = Vectors(at(push.work, kSortAt));
+    groups.v[(to + me) * 2u] = vec4(lo, 0.0);
+    groups.v[(to + me) * 2u + 1u] = vec4(hi, 0.0);
+}
+
+// The box of an inner node: its run of leaves, taking whole groups where it can.
+void node_box(uint me) {
+    Records sizes = Records(push.work);
+    uint leaves = (sizes.v[0].w + kLeaf - 1u) / kLeaf;
+    if (leaves < 2u || me >= leaves - 1u) return;  // not an inner node
     Vectors scene = Vectors(push.scene);
-    vec4 low = scene.v[1u + me * 2u];
-    float mark = scene.v[2u + me * 2u].w;
-    if (mark > 0.0) return;  // a leaf
-    uint left = uint(low.w), right = uint(-mark);
-    scene.v[1u + me * 2u] =
-        vec4(min(scene.v[1u + left * 2u].xyz, scene.v[1u + right * 2u].xyz), low.w);
-    scene.v[2u + me * 2u] =
-        vec4(max(scene.v[2u + left * 2u].xyz, scene.v[2u + right * 2u].xyz), mark);
+    uint first = uint(scene.v[1u + me * 2u].x), end = uint(scene.v[2u + me * 2u].x) + 1u;
+    vec3 lo = vec3(1e30), hi = vec3(-1e30);
+    uint level = 0u, start = 0u, size = leaves;
+    while (first < end) {
+        // A small level has no larger groups above it.
+        bool top = size <= 8u;
+        while (first < end && (top || (first & 7u) != 0u)) read_box(level, start, first++, leaves, lo, hi);
+        while (first < end && (end & 7u) != 0u) read_box(level, start, --end, leaves, lo, hi);
+        first /= 8u;
+        end /= 8u;
+        if (level > 0u) start += size;
+        size = (size + 7u) / 8u;
+        level++;
+    }
+    scene.v[1u + me * 2u].xyz = lo;
+    scene.v[2u + me * 2u].xyz = hi;
 }
 
 void main() {
@@ -323,7 +375,8 @@ void main() {
     else if (push.step == 2u) { if (me == 0u) count_all(); }
     else if (push.step == 3u) place_triangle(me);
     else if (push.step == 4u) make_node(me);
-    else if (push.step == 5u) merge_node(me);
+    else if (push.step == 5u) group_boxes(me);
+    else if (push.step == 8u) node_box(me);
     else if (push.step == 6u) grow_bounds(me);
     else make_key(me);
 }
