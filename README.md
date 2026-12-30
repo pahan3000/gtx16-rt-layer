@@ -24,14 +24,10 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 5. Use it with a real program.
 6. Less memory, more speed.
 
-## Limits
+## Current state
 
-- Experimental. You use it at your own risk. The author takes no responsibility for crashes,
-  lost saves, account bans or any other damage.
-- Offline use only. **Do not use it while anti-cheat is running.**
-  Nothing here bypasses anti-cheat and nothing will.
 - Gears of War: E-Day doesnt boot into gameplay yet
-- Software ray tracing will probably be slow.
+
 
 While the game runs, `d3d12.dll`, `d3d12core.dll` (vkd3d-proton) and `dxgi.dll` (DXVK) are put next to its `.exe`.
 They are removed afterwards. If the window was closed early, run it again.
