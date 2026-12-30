@@ -68,7 +68,13 @@ function Restore-Game {
             Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
             if (-not (Test-Path -LiteralPath $file)) { Remove-Item -LiteralPath $added -Force }
         }
-        if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $file -Force }
+        # Windows can hold the file for a moment after the game is closed, so try again.
+        for ($try = 0; $try -lt 20 -and (Test-Path -LiteralPath $backup); $try++) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $file)) { Move-Item -LiteralPath $backup -Destination $file -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $backup) { Start-Sleep -Milliseconds 500 }
+        }
+        if (Test-Path -LiteralPath $backup) { Write-Host "NOT put back yet: $file. Close the game and run this again." }
     }
 }
 
@@ -146,7 +152,7 @@ try {
 
 $log = $env:GTX16_LOG
 if (Test-Path -LiteralPath $log) {
-    Select-String -LiteralPath $log -Pattern 'GPU:', 'faked', 'rewritten', 'not read', 'not built', 'not kept', 'scene', 'LOST', 'FAILED', 'memory:', 'crumb', 'rays (' |
+    Select-String -LiteralPath $log -Pattern 'GPU:', 'faked', 'rewritten', 'not read', 'not built', 'not kept', 'scene', 'LOST', 'FAILED', 'memory:', 'crumb', 'rays \(' |
         Select-Object -Last 60 | ForEach-Object { $_.Line }
 } else {
     Write-Host 'The layer was NOT loaded.'

@@ -110,6 +110,17 @@ Hit gtx16_hit(uvec2 where, uint c, vec3 tuv, float side, float w) {
     return found;
 }
 
+// Where the ray goes into the box of node n, or 1e31 if it misses it.
+float gtx16_enter(uvec2 where, uint n, vec3 origin, vec3 inv, float tmin, float limit) {
+    vec3 t0 = (scene.v[1u + n * 2u].xyz - origin) * inv;
+    vec3 t1 = (scene.v[2u + n * 2u].xyz - origin) * inv;
+    vec3 near = min(t0, t1);
+    vec3 far = max(t0, t1);
+    float enter = max(max(near.x, near.y), max(near.z, tmin));
+    float leave = min(min(far.x, far.y), min(far.z, limit));
+    return enter > leave ? 1e31 : enter;
+}
+
 // True: a see-through triangle is waiting in q.candidate. False: the search is over.
 bool gtx16_proceed(inout Query q) {
     uvec2 where = q.from.xy;
@@ -201,8 +212,20 @@ bool gtx16_proceed(inout Query q) {
         if (count == 0u) {  // not a leaf: look at both children
             // Children always come after their parent. No room on the stack: leave them out.
             if (first <= n || first >= nodes || n + 1u >= nodes || top > 30u) continue;
-            stack[top++] = first;
-            stack[top++] = n + 1u;
+            // The nearer child goes on top, so it is searched first. A hit in it
+            // often means the farther one does not need to be searched at all.
+            uint a = n + 1u, b = first;
+            float ta = gtx16_enter(where, a, origin, inv, tmin, limit);
+            float tb = gtx16_enter(where, b, origin, inv, tmin, limit);
+            if (tb < ta) {
+                a = first;
+                b = n + 1u;
+                float swap = ta;
+                ta = tb;
+                tb = swap;
+            }
+            if (tb < 1e31) stack[top++] = b;
+            if (ta < 1e31) stack[top++] = a;
             continue;
         }
         if (count > kLeaf || first > kMaxNodes - count) continue;
