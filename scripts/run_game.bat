@@ -77,8 +77,8 @@ $miss = (Read-Host 'Press Enter to play, or type MISS to test with every ray mis
 $env:GTX16_TRIANGLE = if ($miss) { '0' } else { '1' }
 $env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # DXVK shows NVIDIA cards as AMD by default, and games then pick shaders this card cannot run.
-# Not done for Easy Anti-Cheat games.
-if (-not $eac) { $env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False' }
+# Also with Easy Anti-Cheat: it only changes the card name that DXVK reports.
+$env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False'
 $env:VKD3D_DEBUG = 'info'
 # If the card is lost, vkd3d-proton writes what the driver reports about it to vkd3d.log.
 $env:VKD3D_CONFIG = (@($env:VKD3D_CONFIG, 'fault') | Where-Object { $_ }) -join ','
