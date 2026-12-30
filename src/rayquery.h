@@ -13,7 +13,6 @@ struct PushScene {
     // A descriptor table: the address is in the descriptor heap, at
     // heap_offset + index * stride, where the index is in the push data. stride 0: not a table.
     uint32_t heap_offset = 0, stride = 0;
-    bool fixed = false;  // the descriptor is always at heap_offset: no push data
 };
 bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
                       uint64_t scene = 0, const std::vector<PushScene> &pushed = {});

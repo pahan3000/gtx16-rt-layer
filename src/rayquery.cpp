@@ -311,16 +311,11 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             auto pushed_member = [&]() -> bool {
                            // From a binding that the pipeline fills from the push data?
                            auto load = loaded.find(from);
-                           if (load == loaded.end()) return false;
+                           if (load == loaded.end() || !push_var) return false;
                            const auto set = sets.find(load->second), at = bindings.find(load->second);
                            if (set == sets.end() || at == bindings.end()) return false;
                            for (const PushScene &p : pushed) {
                                if (p.set != set->second || p.binding != at->second) continue;
-                               if (p.fixed) {
-                                   source = &p;
-                                   return true;
-                               }
-                               if (!push_var) return false;
                                const uint32_t block = pointee[push_pointer];
                                const Words &kinds = members[block];
                                // An address is a pair. A table index is one number, which
@@ -347,7 +342,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                     value = bound++;
                     emit(to, OpBitcast, {pair_type, value, made->second});
                 }
-            } else if (pushed_member() && (source->stride || source->fixed)) {
+            } else if (pushed_member() && source->stride) {
                 auto number = [&](uint32_t n) {
                     const uint32_t id = bound++;
                     emit(constants, OpConstant, {uint_type, id, n});
@@ -363,21 +358,17 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                     emit(to, code, {type, id, a});
                     return id;
                 };
-                const uint32_t far_type = bound++;
-                emit(constants, 32 /* OpTypePointer */, {far_type, 5349 /* PhysicalStorageBuffer */, pair_type});
-                // Where in the heap: a fixed place, or an index from the push data.
-                uint32_t offset = number(source->heap_offset);
-                if (!source->fixed) {
-                    // The index, from the push data.
-                    const uint32_t push_type = bound++;
-                    emit(constants, 32 /* OpTypePointer */,
-                         {push_type, 9, part < 0 ? uint_type : pair_type});
-                    uint32_t index = op2(65 /* OpAccessChain */, push_type, push_var, number(member));
-                    index = op1(OpLoad, part < 0 ? uint_type : pair_type, index);
-                    if (part >= 0) index = op2(OpCompositeExtract, uint_type, index, uint32_t(part));
-                    offset = op2(OpIAdd, uint_type,
-                        op2(132 /* OpIMul */, uint_type, index, number(source->stride)), offset);
-                }
+                // The index, from the push data.
+                const uint32_t push_type = bound++, far_type = bound++;
+                emit(constants, 32 /* OpTypePointer */,
+                     {push_type, 9, part < 0 ? uint_type : pair_type});
+                emit(constants, 32, {far_type, 5349 /* PhysicalStorageBuffer */, pair_type});
+                uint32_t index = op2(65 /* OpAccessChain */, push_type, push_var, number(member));
+                index = op1(OpLoad, part < 0 ? uint_type : pair_type, index);
+                if (part >= 0) index = op2(OpCompositeExtract, uint_type, index, uint32_t(part));
+                const uint32_t offset = op2(OpIAdd, uint_type,
+                    op2(132 /* OpIMul */, uint_type, index, number(source->stride)),
+                    number(source->heap_offset));
                 // The heap's address, which the layer wrote after the table of scenes.
                 const uint64_t heap_at = scene + kHeapEntry;
                 const uint32_t low = number(uint32_t(heap_at)), high = number(uint32_t(heap_at >> 32)),

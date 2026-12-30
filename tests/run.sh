@@ -18,7 +18,7 @@ for src in out/*.comp out/*.frag out/*.vert out/*.rgen out/*.rchit; do
         if ! log=$(spirv-val --target-env $env "$spv" 2>&1); then
             echo "skipped, test shader itself not valid: $src $kind"; continue
         fi
-        for mode in miss trace fixed; do
+        for mode in miss trace; do
             count=$((count + 1))
             out/rewrite "$spv" "$spv.$mode" $mode; r=$?
             if [ $r != 0 ]; then echo "FAIL $src $kind $mode: rewriter $r"; fail=1

@@ -266,8 +266,7 @@ std::vector<PushScene> pushed_scenes(const VkPipelineShaderStageCreateInfo &stag
             if (!(m.resourceMask & VK_SPIRV_RESOURCE_TYPE_ACCELERATION_STRUCTURE_BIT_EXT)) continue;
             const auto &d = m.sourceData.pushIndex;
             const bool table = m.source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT;
-            const bool fixed = m.source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
-            if (!table && !fixed && m.source != VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT) {
+            if (!table && m.source != VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT) {
                 if (ray)
                     logf("scene binding %u.%u comes from descriptor source %d: not followed yet",
                          m.descriptorSet, m.firstBinding, (int)m.source);
@@ -277,22 +276,12 @@ std::vector<PushScene> pushed_scenes(const VkPipelineShaderStageCreateInfo &stag
                 logf("scene binding %u.%u comes from a descriptor table (heap offset %u, push "
                      "offset %u, stride %u)", m.descriptorSet, m.firstBinding, d.heapOffset,
                      d.pushOffset, d.heapIndexStride);
-            const auto &c = m.sourceData.constantOffset;
-            if (ray && fixed)
-                logf("scene binding %u.%u is at a fixed heap offset %u", m.descriptorSet,
-                     m.firstBinding, c.heapOffset);
-            for (uint32_t k = 0; k < m.bindingCount && k < 16; k++) {
-                if (fixed) {
-                    found.push_back({m.descriptorSet, m.firstBinding + k, 0,
-                                     c.heapOffset + k * c.heapArrayStride, 0, true});
-                    continue;
-                }
+            for (uint32_t k = 0; k < m.bindingCount && k < 16; k++)
                 found.push_back(
                     table ? PushScene{m.descriptorSet, m.firstBinding + k, d.pushOffset,
                                       d.heapOffset + k * d.heapArrayStride, d.heapIndexStride}
                           : PushScene{m.descriptorSet, m.firstBinding + k,
                                       m.sourceData.pushAddressOffset});
-            }
         }
     }
 #endif
