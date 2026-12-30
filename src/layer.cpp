@@ -86,6 +86,8 @@ struct DeviceData {
     bool fake = false;  // this device was given our fake ray query
     Capture *capture = nullptr;  // reads the program's triangles
     uint64_t scene = 0;          // address of their BVH; 0: every ray misses
+    bool driver_only = false;    // no BVH of our own: what the driver cannot trace misses
+    uint64_t own_scene() const { return driver_only ? 0 : scene; }
     unsigned shaders = 0;
     unsigned ray_query_shaders = 0;
     // For the crash log.
@@ -503,7 +505,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
             if (!raygen_code(device, data.scene, infos[i].stage, raygen[i], &sizes[i * 3])) raygen[i].clear();
     InlineShaders shaders;
     if (data.fake)
-        for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.scene, infos[i].stage);
+        for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.own_scene(), infos[i].stage);
     const VkResult result = data.create_compute(device, cache, count, infos, alloc, out);
     for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i], traits[i]);
     for (uint32_t i = 0; result >= 0 && i < count; i++)
@@ -524,7 +526,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(
     if (data.fake)
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; infos[i].pStages && j < infos[i].stageCount; j++)
-                shaders.patch(device, data.scene, infos[i].pStages[j]);
+                shaders.patch(device, data.own_scene(), infos[i].pStages[j]);
     const VkResult result = data.create_graphics(device, cache, count, infos, alloc, out);
     for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i]);
     check_pipeline(device, data, result, "graphics");
@@ -545,7 +547,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRayTracingPipelinesKHR(
     if (data.fake && !deferred)
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; j < infos[i].stageCount; j++)
-                shaders.patch(device, data.scene, infos[i].pStages[j]);
+                shaders.patch(device, data.own_scene(), infos[i].pStages[j]);
     const VkResult result =
         data.create_ray_tracing(device, deferred, cache, count, infos, alloc, out);
     for (uint32_t i = 0; result >= 0 && !deferred && i < count; i++) crumbs_pipeline(out[i], names[i]);
@@ -810,13 +812,24 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             if (!q.flags && q.queueFamilyIndex < count && (families[q.queueFamilyIndex].queueFlags & can))
                 family = q.queueFamilyIndex;
         }
-        if (set_loader_data && family != UINT32_MAX) {
+        // GTX16_NO_OWN_SCENE=1: only the driver traces. Saves building and keeping our BVH.
+        const char *slim = std::getenv("GTX16_NO_OWN_SCENE");
+        if (driver && slim && *slim == '1') {
+            drv_device(*out, gpu, gdpa, memory, logf);
+            const uint64_t slot = drv_heap_slot(*out);
+            if (slot) {
+                data.driver_only = true;
+                data.scene = slot - kHeapOffset;  // the shaders read the heap's address there
+                logf("our own scene is OFF: jobs the driver cannot trace hit nothing");
+            }
+        }
+        if (!data.driver_only && set_loader_data && family != UINT32_MAX) {
             data.capture = capture_create(*out, gdpa, memory, about.limits.timestampPeriod, logf,
                                           family, set_loader_data);
             data.scene = capture_address(data.capture);
         }
         if (!data.scene) logf("could not make the scene buffer: every ray misses");
-        if (data.scene && driver) drv_device(*out, gpu, gdpa, memory, logf);
+        if (data.scene && driver && !drv_on(*out)) drv_device(*out, gpu, gdpa, memory, logf);
     }
     std::lock_guard<std::mutex> guard(g_lock);
     start_watch(*out, data);
@@ -857,7 +870,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
         next = data.create_shader;
         number = ++data.shaders;
         fake = data.fake;
-        scene = data.scene;
+        scene = data.own_scene();
     }
     // E-Day diagnostics: report the SPIR-V header and capabilities for every
     // early module, and for every ray query module. This distinguishes "no ray-query capability" from a

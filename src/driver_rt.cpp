@@ -20,7 +20,7 @@ const uint32_t kSlots = 4096;  // indirect sizes: used in turn
     X(CreateComputePipelines) X(DestroyPipeline) X(GetRayTracingShaderGroupHandlesKHR) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
     X(BindBufferMemory) X(MapMemory) X(GetBufferDeviceAddress) X(CmdBindPipeline) X(CmdDispatch) \
-    X(CmdPushDataEXT) X(CmdPipelineBarrier) X(CmdTraceRaysKHR) X(CmdTraceRaysIndirectKHR)
+    X(CmdPushDataEXT) X(CmdPipelineBarrier) X(CmdUpdateBuffer) X(CmdBindResourceHeapEXT) X(CmdTraceRaysKHR) X(CmdTraceRaysIndirectKHR)
 
 struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -54,12 +54,13 @@ struct Device {
     PFN_vkCmdDispatchIndirect2KHR indirect2 = nullptr;
 #endif
     PFN_vkCreateBuffer create_buffer = nullptr;
+    PFN_vkCmdBindResourceHeapEXT bind_heap = nullptr;
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
 
     VkShaderModule hit = VK_NULL_HANDLE, miss = VK_NULL_HANDLE;
     VkPipeline groups = VK_NULL_HANDLE;
-    Buffer sizes;
+    Buffer sizes, heap;  // heap: only without our own scene
     uint32_t slot = 0;
     // Hit tables by the handle in them: pipelines with the same handle share one.
     std::unordered_map<std::string, Buffer> tables;
@@ -214,6 +215,17 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer cmd, const VkPushDataI
     next(cmd, info);
 }
 
+VKAPI_ATTR void VKAPI_CALL CmdBindResourceHeapEXT(VkCommandBuffer cmd, const VkBindHeapInfoEXT *info) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    Device &d = *find(cmd);
+    d.bind_heap(cmd, info);
+    if (!d.heap.buffer) return;
+    barrier(d, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const uint64_t address = info->heapRange.address;
+    d.CmdUpdateBuffer(cmd, d.heap.buffer, 0, sizeof(address), &address);
+    barrier(d, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+}
+
 VKAPI_ATTR void VKAPI_CALL CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
     PFN_vkCmdDispatch next;
     {
@@ -365,6 +377,14 @@ void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
     g_devices[key(device)] = std::move(d);
 }
 
+uint64_t drv_heap_slot(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    Device *d = find(device);
+    void *unused;
+    if (!d || !make_buffer(*d, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, d->heap, &unused)) return 0;
+    return d->heap.address;
+}
+
 void drv_destroy(VkDevice device) {
     std::lock_guard<std::mutex> guard(g_lock);
     Device *d = find(device);
@@ -375,6 +395,7 @@ void drv_destroy(VkDevice device) {
     }
     for (auto &t : d->tables) free_buffer(*d, t.second);
     free_buffer(*d, d->sizes);
+    free_buffer(*d, d->heap);
     d->DestroyPipeline(device, d->groups, nullptr);
     d->DestroyShaderModule(device, d->hit, nullptr);
     d->DestroyShaderModule(device, d->miss, nullptr);
@@ -495,6 +516,7 @@ PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunctio
     TRACK(CmdDispatchIndirect2KHR, indirect2)
 #endif
     TRACK(CreateBuffer, create_buffer)
+    TRACK(CmdBindResourceHeapEXT, bind_heap)
     TRACK(DestroyBuffer, destroy_buffer)
     TRACK(DestroyPipeline, destroy_pipeline)
 #undef TRACK
@@ -506,7 +528,7 @@ void drv_report() {
     for (auto &entry : g_devices) {
         Device &d = entry.second;
         if (!d.direct && !d.from_buffer && !d.kept) continue;
-        d.log("driver ray tracing: %llu direct and %llu indirect dispatches traced, %llu kept our search",
+        d.log("driver ray tracing: %llu direct and %llu indirect dispatches traced, %llu indirect ones could not be",
               d.direct, d.from_buffer, d.kept);
         d.direct = d.from_buffer = d.kept = 0;
     }
@@ -514,6 +536,7 @@ void drv_report() {
 #else  // old Vulkan headers: this path is left out
 bool drv_features(const VkDeviceCreateInfo &) { return false; }
 void drv_device(VkDevice, VkPhysicalDevice, PFN_vkGetDeviceProcAddr, const VkPhysicalDeviceMemoryProperties &, DriverLog) {}
+uint64_t drv_heap_slot(VkDevice) { return 0; }
 void drv_destroy(VkDevice) {}
 bool drv_on(VkDevice) { return false; }
 void drv_pipeline(VkDevice, VkPipeline, const VkComputePipelineCreateInfo &, const std::vector<uint32_t> &, const uint32_t *) {}

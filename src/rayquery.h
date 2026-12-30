@@ -4,6 +4,10 @@
 #include <cstdint>
 #include <vector>
 
+// Where in the first scene buffer the descriptor heap's address is: the entry after the table of
+// scenes (kTable and kScenes in src/trace.comp).
+const uint64_t kHeapOffset = (1u + 1572864u * 6u + 65536u * 6u + 1u + 4u) * 16ull;
+
 // Returns false (and leaves "out" alone) if the shader does not use ray query.
 // scene = 0: every ray misses (stage 3).
 // Otherwise rays are traced against the BVH in the buffer at that address (stage 4).

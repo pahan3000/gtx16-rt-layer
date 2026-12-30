@@ -61,10 +61,6 @@ std::string text_of(const uint32_t *words, uint32_t count) {
 
 using Words = std::vector<uint32_t>;
 
-// Byte offset of the descriptor heap's address in the first scene buffer: the entry after the
-// table of scenes (kTable and kScenes in src/trace.comp).
-const uint64_t kHeapEntry = (1u + 1572864u * 6u + 65536u * 6u + 1u + 4u) * 16ull;
-
 void emit(Words &to, uint32_t op, std::initializer_list<uint32_t> args) {
     to.push_back(uint32_t(args.size() + 1) << 16 | op);
     to.insert(to.end(), args);
@@ -386,7 +382,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                     op2(132 /* OpIMul */, uint_type, index, number(source->stride)),
                     number(source->heap_offset));
                 // The heap's address, which the layer wrote after the table of scenes.
-                const uint64_t heap_at = scene + kHeapEntry;
+                const uint64_t heap_at = scene + kHeapOffset;
                 const uint32_t low = number(uint32_t(heap_at)), high = number(uint32_t(heap_at >> 32)),
                                where = bound++;
                 emit(constants, 44 /* OpConstantComposite */, {pair_type, where, low, high});
