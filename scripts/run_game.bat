@@ -63,7 +63,7 @@ function Restore-Game {
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
-Get-ChildItem -LiteralPath $logs -File | Remove-Item -Force
+Get-ChildItem -LiteralPath $logs | Remove-Item -Recurse -Force
 $zip = Join-Path $here 'logs.zip'
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 

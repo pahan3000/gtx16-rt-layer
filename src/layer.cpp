@@ -402,9 +402,15 @@ VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice gpu,
     const InstanceData data = instance_of(gpu);
     data.features2(gpu, features);
     if (!needs_fake(data, gpu)) return;
-    for (auto *s = (VkBaseOutStructure *)features->pNext; s; s = s->pNext)
+    for (auto *s = (VkBaseOutStructure *)features->pNext; s; s = s->pNext) {
         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
             ((VkPhysicalDeviceRayQueryFeaturesKHR *)s)->rayQuery = VK_TRUE;
+        // With module identifiers, vkd3d-proton builds cached pipelines without giving us
+        // the shader code, so there is nothing to rewrite.
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT)
+            ((VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT *)s)->shaderModuleIdentifier =
+                VK_FALSE;
+    }
 }
 
 void log_gpu(const InstanceData &data, VkPhysicalDevice gpu) {
