@@ -80,6 +80,8 @@ $env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # Not done for Easy Anti-Cheat games.
 if (-not $eac) { $env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False' }
 $env:VKD3D_DEBUG = 'info'
+# If the card is lost, vkd3d-proton writes what the driver reports about it to vkd3d.log.
+$env:VKD3D_CONFIG = (@($env:VKD3D_CONFIG, 'fault') | Where-Object { $_ }) -join ','
 $env:DXVK_LOG_PATH = $logs
 $env:VKD3D_LOG_FILE = Join-Path $logs 'vkd3d.log'
 
@@ -89,6 +91,7 @@ $json = Join-Path $here 'gtx16_layer.json'
 $admin = $false
 try { $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators') } catch {}
 
+$began = Get-Date
 try {
     Restore-Game
     foreach ($n in $dlls) {
@@ -135,6 +138,12 @@ if (Test-Path -LiteralPath $log) {
     Write-Host 'The layer was NOT loaded.'
 }
 "game: $(Split-Path -Leaf $game)`r`noptions: $options`r`nrays miss: $miss" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
+# What Windows noted about the graphics driver during this run.
+$events = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $began } -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -match '^(nvlddmkm|Display)$' } |
+    ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName) $($_.Id): $($_.Message) $($_.Properties.Value -join ' ')" }
+if (-not $events) { $events = 'no graphics driver events' }
+$events | Set-Content -LiteralPath (Join-Path $logs 'windows_events.txt')
 Compress-Archive -Path (Join-Path $logs '*') -DestinationPath $zip -Force
 Write-Host "Logs are in: $zip"
 exit 0
