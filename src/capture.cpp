@@ -30,7 +30,8 @@ const VkDeviceSize kSceneBytes = (kMatricesAt + VkDeviceSize(kMaxMatrices) * 6) 
 // Several scenes: up to this many buffers. Only the first has the table trace.comp reads
 // after its matrices (the scene built last, then one entry for each buffer).
 const uint32_t kScenes = 4;
-const VkDeviceSize kTableAt = kSceneBytes, kTableBytes = (1 + kScenes) * 16;
+const VkDeviceSize kTableAt = kSceneBytes, kTableBytes = (2 + kScenes) * 16;  // the last: heap address
+const VkDeviceSize kHeapAt = kTableAt + (1 + kScenes) * 16;
 struct Scene {
     VkAccelerationStructureKHR of = VK_NULL_HANDLE;  // whose scene this is
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -100,7 +101,11 @@ struct Capture {
     FIELD(CreateShaderModule) FIELD(DestroyShaderModule)
     FIELD(CreatePipelineLayout) FIELD(DestroyPipelineLayout) FIELD(CreateComputePipelines)
     FIELD(DestroyPipeline) FIELD(CmdDispatch) FIELD(CmdDispatchIndirect) FIELD(CmdUpdateBuffer)
-    FIELD(CmdBindPipeline) FIELD(CmdPushConstants) FIELD(CmdPushConstants2KHR)
+    FIELD(CmdBindPipeline) FIELD(CmdPushConstants)
+#ifdef VK_EXT_descriptor_heap
+    PFN_vkCmdBindResourceHeapEXT CmdBindResourceHeapEXT = nullptr;
+#endif
+    FIELD(CmdPushConstants2KHR)
     FIELD(CreateQueryPool) FIELD(DestroyQueryPool) FIELD(CmdResetQueryPool)
     FIELD(CmdWriteTimestamp) FIELD(GetQueryPoolResults)
 #undef FIELD
@@ -519,6 +524,21 @@ HOOK(void, CmdPushConstants2KHR)(VkCommandBuffer cmd, const VkPushConstantsInfoK
     pushed(c, cmd, info->layout, info->stageFlags, info->offset, info->size, info->pValues);
     c.CmdPushConstants2KHR(cmd, info);
 }
+#ifdef VK_EXT_descriptor_heap
+// A shader that gets its scene from a descriptor table reads it out of the descriptor heap, so
+// it needs to know where the heap is. vkd3d-proton binds it in every command buffer that uses it.
+HOOK(void, CmdBindResourceHeapEXT)(VkCommandBuffer cmd, const VkBindHeapInfoEXT *info) {
+    Capture &c = of(cmd);
+    c.CmdBindResourceHeapEXT(cmd, info);
+    const uint64_t heap[2] = {info->heapRange.address, 0};
+    full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kHeapAt, 16, heap);
+    full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
+}
+#endif
+
 HOOK(VkDeviceAddress, GetAccelerationStructureDeviceAddressKHR)(
     VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *info) {
     Capture &c = of(device);
@@ -674,6 +694,10 @@ PFN_vkVoidFunction capture_hook(const char *name) {
     if (!std::strcmp(name, "vkCmdPushConstants")) return (PFN_vkVoidFunction)CmdPushConstants;
     if (!std::strcmp(name, "vkCmdPushConstants2") || !std::strcmp(name, "vkCmdPushConstants2KHR"))
         return (PFN_vkVoidFunction)CmdPushConstants2KHR;
+#ifdef VK_EXT_descriptor_heap
+    if (!std::strcmp(name, "vkCmdBindResourceHeapEXT"))
+        return (PFN_vkVoidFunction)CmdBindResourceHeapEXT;
+#endif
 #define MATCH(n, fn) \
     if (!std::strcmp(name, "vk" n)) return (PFN_vkVoidFunction)fn;
 #define SAME(n) MATCH(#n, n)
@@ -697,7 +721,11 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     LOAD(CreateShaderModule) LOAD(DestroyShaderModule)
     LOAD(CreatePipelineLayout) LOAD(DestroyPipelineLayout) LOAD(CreateComputePipelines)
     LOAD(DestroyPipeline) LOAD(CmdDispatch) LOAD(CmdDispatchIndirect) LOAD(CmdUpdateBuffer)
-    LOAD(CmdBindPipeline) LOAD(CmdPushConstants) LOAD(CmdPushConstants2KHR)
+    LOAD(CmdBindPipeline) LOAD(CmdPushConstants)
+#ifdef VK_EXT_descriptor_heap
+    LOAD(CmdBindResourceHeapEXT)
+#endif
+    LOAD(CmdPushConstants2KHR)
     LOAD(CreateQueryPool) LOAD(DestroyQueryPool) LOAD(CmdResetQueryPool)
     LOAD(CmdWriteTimestamp) LOAD(GetQueryPoolResults)
 #undef LOAD

@@ -46,6 +46,10 @@ std::string text_of(const uint32_t *words, uint32_t count) {
 
 using Words = std::vector<uint32_t>;
 
+// Byte offset of the descriptor heap's address in the first scene buffer: the entry after the
+// table of scenes (kTable and kScenes in src/trace.comp).
+const uint64_t kHeapEntry = (1u + 1048576u * 6u + 65536u * 6u + 1u + 4u) * 16ull;
+
 void emit(Words &to, uint32_t op, std::initializer_list<uint32_t> args) {
     to.push_back(uint32_t(args.size() + 1) << 16 | op);
     to.insert(to.end(), args);
@@ -302,6 +306,8 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             uint32_t from = w[2];
             while (copy_of.count(from)) from = copy_of[from];
             uint32_t member = 0;
+            int part = -1;                     // table: which half of a pair holds the index
+            const PushScene *source = nullptr;
             auto pushed_member = [&]() -> bool {
                            // From a binding that the pipeline fills from the push data?
                            auto load = loaded.find(from);
@@ -311,12 +317,20 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                            for (const PushScene &p : pushed) {
                                if (p.set != set->second || p.binding != at->second) continue;
                                const uint32_t block = pointee[push_pointer];
-                               const auto it = offsets.find({block, p.offset});
-                               if (it == offsets.end() || it->second >= members[block].size() ||
-                                   members[block][it->second] != pair_type)
-                                   return false;
-                               member = it->second;
-                               return true;
+                               const Words &kinds = members[block];
+                               // An address is a pair. A table index is one number, which
+                               // may also be half of a pair.
+                               for (uint32_t back = 0; back <= (p.stride ? 4u : 0u); back += 4) {
+                                   const auto it = offsets.find({block, p.offset - back});
+                                   if (it == offsets.end() || it->second >= kinds.size()) continue;
+                                   const uint32_t kind = kinds[it->second];
+                                   if (kind == pair_type) part = p.stride ? int(back / 4) : -1;
+                                   else if (!p.stride || back || kind != uint_type) continue;
+                                   member = it->second;
+                                   source = &p;
+                                   return true;
+                               }
+                               return false;
                            }
                            return false;
                        };
@@ -328,7 +342,53 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                     value = bound++;
                     emit(to, OpBitcast, {pair_type, value, made->second});
                 }
-            } else if (pushed_member()) {
+            } else if (pushed_member() && source->stride) {
+                auto number = [&](uint32_t n) {
+                    const uint32_t id = bound++;
+                    emit(constants, OpConstant, {uint_type, id, n});
+                    return id;
+                };
+                auto op2 = [&](uint32_t code, uint32_t type, uint32_t a, uint32_t b) {
+                    const uint32_t id = bound++;
+                    emit(to, code, {type, id, a, b});
+                    return id;
+                };
+                auto op1 = [&](uint32_t code, uint32_t type, uint32_t a) {
+                    const uint32_t id = bound++;
+                    emit(to, code, {type, id, a});
+                    return id;
+                };
+                // The index, from the push data.
+                const uint32_t push_type = bound++, far_type = bound++;
+                emit(constants, 32 /* OpTypePointer */,
+                     {push_type, 9, part < 0 ? uint_type : pair_type});
+                emit(constants, 32, {far_type, 5349 /* PhysicalStorageBuffer */, pair_type});
+                uint32_t index = op2(65 /* OpAccessChain */, push_type, push_var, number(member));
+                index = op1(OpLoad, part < 0 ? uint_type : pair_type, index);
+                if (part >= 0) index = op2(OpCompositeExtract, uint_type, index, uint32_t(part));
+                const uint32_t offset = op2(OpIAdd, uint_type,
+                    op2(132 /* OpIMul */, uint_type, index, number(source->stride)),
+                    number(source->heap_offset));
+                // The heap's address, which the layer wrote after the table of scenes.
+                const uint64_t heap_at = scene + kHeapEntry;
+                const uint32_t low = number(uint32_t(heap_at)), high = number(uint32_t(heap_at >> 32)),
+                               where = bound++;
+                emit(constants, 44 /* OpConstantComposite */, {pair_type, where, low, high});
+                auto read = [&](uint32_t address) {
+                    const uint32_t pointer = op1(OpBitcast, far_type, address), id = bound++;
+                    emit(to, OpLoad, {pair_type, id, pointer, 2 /* Aligned */, 8});
+                    return id;
+                };
+                const uint32_t heap = read(where);
+                // 64 bit addition with two 32 bit numbers
+                const uint32_t lo = op2(OpCompositeExtract, uint_type, heap, 0),
+                               hi = op2(OpCompositeExtract, uint_type, heap, 1),
+                               sum = op2(OpIAdd, uint_type, lo, offset),
+                               over = op2(176 /* OpULessThan */, bool_type, sum, lo), carry = bound++;
+                emit(to, 169 /* OpSelect */, {uint_type, carry, over, number(1), number(0)});
+                const uint32_t top = op2(OpIAdd, uint_type, hi, carry);
+                value = read(op2(OpCompositeConstruct, pair_type, sum, top));
+            } else if (source) {
                 const uint32_t pointer_type = bound++, index = bound++, pointer = bound++;
                 value = bound++;
                 emit(constants, 32 /* OpTypePointer */, {pointer_type, 9, pair_type});
