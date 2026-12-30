@@ -580,7 +580,9 @@ HOOK(void, CmdBindResourceHeapEXT)(VkCommandBuffer cmd, const VkBindHeapInfoEXT 
         kept = *info;
         kept.pNext = nullptr;
     }
-    const uint64_t heap[2] = {info->heapRange.address, 0};
+    // The second number: 1 turns on the HIT test in the shaders (src/trace.comp).
+    const char *hit = std::getenv("GTX16_HIT");
+    const uint64_t heap[2] = {info->heapRange.address, hit && *hit == '1' ? 1u : 0u};
     full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kHeapAt, 16, heap);

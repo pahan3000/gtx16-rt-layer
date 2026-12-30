@@ -58,7 +58,8 @@ void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, 
     for (int k = 0; k < 6; k++) none.place[k] = vec4(0.0);
     q.origin = vec4(origin, tmin);
     q.dir = vec4(dir, tmax);
-    q.info = uvec4(flags, mask, 0u, 0u);
+    // z: the HIT test is on (src/capture.cpp puts it next to the heap's address).
+    q.info = uvec4(flags, mask, Table(first).v[kTable + kScenes + 1u].z, 0u);
     q.walk = uvec4(1u, 0u, 0u, 0u);
     q.stack[0] = 0u;  // the top of the tree
     q.committed = none;
@@ -91,7 +92,19 @@ bool gtx16_proceed(inout Query q) {
     uint nodes = min(uint(scene.v[0].x), kMaxNodes);
     uint steps = 0u;  // nodes looked at in this call
     uint flags = q.info.x;
-    if (q.info.w != 0u || nodes == 0u || (flags & 0x100u) != 0u) return false;
+    if (q.info.w != 0u || (flags & 0x100u) != 0u) return false;
+    if (q.info.z != 0u) {  // HIT test: every ray hits something solid, very close
+        Hit made;
+        made.hit = vec4(min(q.origin.w + 1.0, q.dir.w), 0.33, 0.33, 1.0);
+        made.ids = vec4(0.0);
+        made.more = vec4(0.0, 1.0, 0.0, 0.0);  // the front side
+        for (int k = 0; k < 6; k++)  // the object is not moved or turned
+            made.place[k] = vec4(equal(ivec4(k % 3), ivec4(0, 1, 2, 3)));
+        q.committed = made;
+        q.info.w = 1u;
+        return false;
+    }
+    if (nodes == 0u) return false;
     uint corners = 1u + nodes * 2u;
     vec3 origin = q.origin.xyz, dir = q.dir.xyz;
     float tmin = q.origin.w;

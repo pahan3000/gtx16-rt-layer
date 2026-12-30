@@ -84,7 +84,9 @@ $env:VK_ADD_LAYER_PATH = $here
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
 $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
 # Crash test: with no hits the program's scene is not traced at all.
-$miss = (Read-Host 'Press Enter to play, or type MISS to test with every ray missing') -eq 'MISS'
+$mode = Read-Host 'Press Enter to play, or type MISS or HIT to test with every ray missing or hitting'
+$miss = $mode -eq 'MISS'
+$env:GTX16_HIT = if ($mode -eq 'HIT') { '1' } else { '0' }
 $env:GTX16_TRIANGLE = if ($miss) { '0' } else { '1' }
 $env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # DXVK shows NVIDIA cards as AMD by default, and games then pick shaders this card cannot run.
@@ -149,7 +151,7 @@ if (Test-Path -LiteralPath $log) {
 } else {
     Write-Host 'The layer was NOT loaded.'
 }
-"game: $(Split-Path -Leaf $game)`r`noptions: $options`r`nrays miss: $miss" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
+"game: $(Split-Path -Leaf $game)`r`noptions: $options`r`nrays miss: $miss`r`nrays hit: $($mode -eq 'HIT')" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
 # What Windows noted about the graphics driver during this run.
 $events = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $began } -ErrorAction SilentlyContinue |
     Where-Object { $_.ProviderName -match '^(nvlddmkm|Display)$' } |
