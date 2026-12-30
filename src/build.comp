@@ -246,18 +246,6 @@ void place_triangle(uint me) {
 // their keys changes, which is a border in space. With L leaves, nodes 0 to L - 2 are the
 // inner ones (0 is the top) and leaf j is node L - 1 + j.
 
-// Once the triangles are placed, only the leaves' keys are still needed from the sorted
-// list. Its other words hold, for climbing from the leaves to the top: each node's parent,
-// and how many children of an inner node have their box.
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Links { uint a[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Boxes { vec4 v[]; };
-
-// The word of the list that holds the parent of a node.
-uint parent_at(uint node, uint leaves) {
-    if (node >= leaves - 1u) return (node - (leaves - 1u)) * kLeaf * 2u + 1u;
-    return (node * kLeaf + 1u) * 2u;
-}
-
 // How many leading bits the keys of leaves a and b share; -1 if there is no leaf b.
 int shared_bits(int a, int b, int leaves) {
     if (b < 0 || b >= leaves) return -1;
@@ -309,37 +297,23 @@ void make_node(uint me) {
     int left = min(i, other) == middle ? leaves - 1 + middle : middle;
     int right = max(i, other) == middle + 1 ? leaves + middle : middle + 1;
     // w: the left child, and (below 0, which marks an inner node) the right child.
-    // The box is filled in later from the children, by climb.
-    Links links = Links(at(push.work, kSortAt));
-    links.a[(me * kLeaf + 2u) * 2u] = 0u;  // no child has arrived yet
-    links.a[parent_at(uint(left), uint(leaves))] = me;
-    links.a[parent_at(uint(right), uint(leaves))] = me;
+    // The box is filled in later from the children, by merge_node.
     scene.v[1u + me * 2u] = vec4(vec3(1e30), float(left));
     scene.v[2u + me * 2u] = vec4(vec3(-1e30), -float(right));
 }
 
-// Goes up from a leaf, giving each node the box around its two children. The first child to
-// arrive at a node stops there; the second one knows both boxes are ready and goes on. So
-// one pass does the whole tree.
-void climb(uint me) {
-    Records sizes = Records(push.work);
-    uint total = sizes.v[0].w, nodes = sizes.v[1].w;
-    uint leaves = (total + kLeaf - 1u) / kLeaf;
-    if (me >= nodes || me < leaves - 1u) return;  // start at the leaves
-    Links links = Links(at(push.work, kSortAt));
-    Boxes scene = Boxes(push.scene);
-    uint node = me;
-    while (node != 0u) {
-        uint up = links.a[parent_at(node, leaves)];
-        memoryBarrierBuffer();  // our box is written before we say we are here
-        if (atomicAdd(links.a[(up * kLeaf + 2u) * 2u], 1u) == 0u) return;
-        memoryBarrierBuffer();  // the other child's box is read after it said so
-        float left = scene.v[1u + up * 2u].w, mark = scene.v[2u + up * 2u].w;
-        uint a = uint(left), b = uint(-mark);
-        scene.v[1u + up * 2u] = vec4(min(scene.v[1u + a * 2u].xyz, scene.v[1u + b * 2u].xyz), left);
-        scene.v[2u + up * 2u] = vec4(max(scene.v[2u + a * 2u].xyz, scene.v[2u + b * 2u].xyz), mark);
-        node = up;
-    }
+// The box around two children. Run once per level of the tree, so boxes move up to the top.
+void merge_node(uint me) {
+    if (me >= Records(push.work).v[1].w) return;
+    Vectors scene = Vectors(push.scene);
+    vec4 low = scene.v[1u + me * 2u];
+    float mark = scene.v[2u + me * 2u].w;
+    if (mark > 0.0) return;  // a leaf
+    uint left = uint(low.w), right = uint(-mark);
+    scene.v[1u + me * 2u] =
+        vec4(min(scene.v[1u + left * 2u].xyz, scene.v[1u + right * 2u].xyz), low.w);
+    scene.v[2u + me * 2u] =
+        vec4(max(scene.v[2u + left * 2u].xyz, scene.v[2u + right * 2u].xyz), mark);
 }
 
 void main() {
@@ -349,7 +323,7 @@ void main() {
     else if (push.step == 2u) { if (me == 0u) count_all(); }
     else if (push.step == 3u) place_triangle(me);
     else if (push.step == 4u) make_node(me);
-    else if (push.step == 5u) climb(me);
+    else if (push.step == 5u) merge_node(me);
     else if (push.step == 6u) grow_bounds(me);
     else make_key(me);
 }
