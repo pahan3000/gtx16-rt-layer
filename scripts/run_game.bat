@@ -80,6 +80,10 @@ if (-not $eac) { $env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False' }
 $env:VKD3D_DEBUG = 'info'
 $env:DXVK_LOG_PATH = $logs
 $env:VKD3D_LOG_FILE = Join-Path $logs 'vkd3d.log'
+# Keep the game's shaders in logs.zip, to see why one fails. Shaders read from the cache are not saved.
+$env:VKD3D_SHADER_DUMP_PATH = Join-Path $logs 'shaders'
+$env:VKD3D_SHADER_CACHE_PATH = '0'
+New-Item -ItemType Directory -Force $env:VKD3D_SHADER_DUMP_PATH | Out-Null
 
 # With admin rights Vulkan ignores VK_ADD_LAYER_PATH, so list the layer in the registry for now.
 $key = 'HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers'
