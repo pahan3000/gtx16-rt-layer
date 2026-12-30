@@ -213,6 +213,36 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
 
 // Some programs put the shader code inside the pipeline instead of a shader module.
 // This swaps in the new code for one call and puts the old code back afterwards.
+// The original code of ray query modules: a pipeline may need it rewritten differently.
+std::unordered_map<VkShaderModule, std::vector<uint32_t>> g_ray_code;  // guarded by g_lock
+
+// Which scene bindings does this stage fill with an address from its push data? That is how
+// vkd3d-proton passes a DirectX 12 root parameter when it uses the descriptor heap.
+std::vector<PushScene> pushed_scenes(const VkPipelineShaderStageCreateInfo &stage) {
+    std::vector<PushScene> found;
+#ifdef VK_EXT_descriptor_heap
+    for (auto *s = (const VkBaseInStructure *)stage.pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) continue;
+        auto *info = (const VkShaderDescriptorSetAndBindingMappingInfoEXT *)s;
+        for (uint32_t i = 0; i < info->mappingCount; i++) {
+            const auto &m = info->pMappings[i];
+            if (!(m.resourceMask & VK_SPIRV_RESOURCE_TYPE_ACCELERATION_STRUCTURE_BIT_EXT)) continue;
+            if (m.source != VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT) {
+                logf("scene binding %u.%u comes from descriptor source %d: not followed yet, "
+                     "the scene built last is searched",
+                     m.descriptorSet, m.firstBinding, (int)m.source);
+                continue;
+            }
+            for (uint32_t k = 0; k < m.bindingCount && k < 16; k++)
+                found.push_back({m.descriptorSet, m.firstBinding + k, m.sourceData.pushAddressOffset});
+        }
+    }
+#endif
+    return found;
+}
+
+// Some programs put the shader code inside the pipeline instead of a shader module.
+// This swaps in the new code for one call and puts the old code back afterwards.
 struct InlineShaders {
     struct Saved {
         VkShaderModuleCreateInfo *info;
@@ -221,13 +251,19 @@ struct InlineShaders {
     };
     std::vector<Saved> saved;
     std::vector<std::vector<uint32_t>> code;
+    std::vector<std::pair<VkPipelineShaderStageCreateInfo *, VkShaderModule>> swapped;
+    std::vector<VkShaderModule> temporary;  // made for this one call
+    VkDevice owner = VK_NULL_HANDLE;
+    PFN_vkDestroyShaderModule destroy = nullptr;
 
     void patch(VkDevice device, uint64_t scene, const VkPipelineShaderStageCreateInfo &stage) {
+        const std::vector<PushScene> pushed = pushed_scenes(stage);
+        if (stage.module && !pushed.empty()) remake(device, scene, stage, pushed);
         for (auto *s = (const VkBaseInStructure *)stage.pNext; s; s = s->pNext) {
             if (s->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) continue;
             auto *info = (VkShaderModuleCreateInfo *)s;
             std::vector<uint32_t> changed;
-            if (!remove_ray_query(info->pCode, info->codeSize, changed, scene)) continue;
+            if (!remove_ray_query(info->pCode, info->codeSize, changed, scene, pushed)) continue;
             saved.push_back({info, info->pCode, info->codeSize});
             code.push_back(std::move(changed));
             info->pCode = code.back().data();  // moving the outer vector keeps this address
@@ -235,7 +271,36 @@ struct InlineShaders {
             count_rewrite(device);
         }
     }
+    // A module was made without knowing about the mapping: make one that follows it.
+    void remake(VkDevice device, uint64_t scene, const VkPipelineShaderStageCreateInfo &stage,
+                const std::vector<PushScene> &pushed) {
+        std::vector<uint32_t> original, changed;
+        PFN_vkCreateShaderModule create;
+        PFN_vkGetDeviceProcAddr gdpa;
+        {
+            std::lock_guard<std::mutex> guard(g_lock);
+            const auto found = g_ray_code.find(stage.module);
+            if (found == g_ray_code.end()) return;
+            original = found->second;
+            create = g_devices[key(device)].create_shader;
+            gdpa = g_devices[key(device)].gdpa;
+        }
+        if (!remove_ray_query(original.data(), original.size() * 4, changed, scene, pushed)) return;
+        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        info.codeSize = changed.size() * 4;
+        info.pCode = changed.data();
+        VkShaderModule made = VK_NULL_HANDLE;
+        if (create(device, &info, nullptr, &made) != VK_SUCCESS) return;
+        owner = device;
+        destroy = (PFN_vkDestroyShaderModule)gdpa(device, "vkDestroyShaderModule");
+        auto *writable = const_cast<VkPipelineShaderStageCreateInfo *>(&stage);
+        swapped.push_back({writable, stage.module});
+        writable->module = made;
+        temporary.push_back(made);
+    }
     ~InlineShaders() {
+        for (size_t i = swapped.size(); i--;) swapped[i].first->module = swapped[i].second;
+        for (VkShaderModule module : temporary) destroy(owner, module, nullptr);
         for (size_t i = saved.size(); i--;) {
             saved[i].info->pCode = saved[i].code;
             saved[i].info->codeSize = saved[i].size;
@@ -602,7 +667,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
     VkShaderModuleCreateInfo copy = *info;
     copy.pCode = changed.data();
     copy.codeSize = changed.size() * 4;
-    return next(device, &copy, alloc, out);
+    const VkResult result = next(device, &copy, alloc, out);
+    if (result == VK_SUCCESS) {  // replaces what an old module with this handle had
+        std::lock_guard<std::mutex> guard(g_lock);
+        g_ray_code[*out].assign(info->pCode, info->pCode + info->codeSize / 4);
+    }
+    return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceLayerProperties(uint32_t *count,

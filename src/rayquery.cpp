@@ -61,7 +61,7 @@ void emit_text(Words &to, uint32_t op, const uint32_t *id, const char *text) {
 }  // namespace
 
 bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
-                      uint64_t scene) {
+                      uint64_t scene, const std::vector<PushScene> &pushed) {
     const bool triangle = scene != 0;
     const size_t words = bytes / 4;
     if (!code || words < 5 || code[0] != 0x07230203u) return false;
@@ -78,10 +78,27 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     std::set<uint32_t> scenes, still_needed;          // acceleration structures
     std::unordered_map<uint32_t, uint32_t> address_of;  // scene made from an address -> that value
     std::unordered_map<uint32_t, uint32_t> copy_of;     // OpCopyObject
+    // For scenes that come from a binding: what was loaded from where, and the push block.
+    std::unordered_map<uint32_t, uint32_t> loaded, sets, bindings;  // id -> pointer, set, binding
+    std::unordered_map<uint32_t, uint32_t> pointee;                 // pointer type -> type
+    std::unordered_map<uint32_t, Words> members;                    // struct -> member types
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> offsets;      // {struct, offset} -> member
+    uint32_t push_var = 0, push_pointer = 0;
     for (size_t i = 5; i < words;) {
         const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
         if (!count || i + count > words) return false;  // broken shader: leave it alone
         const uint32_t *w = code + i;
+        if (op == OpLoad && count >= 4) loaded[code[i + 2]] = code[i + 3];
+        if (op == OpDecorate && count == 4 && w[2] == 34 /* DescriptorSet */) sets[w[1]] = w[3];
+        if (op == OpDecorate && count == 4 && w[2] == 33 /* Binding */) bindings[w[1]] = w[3];
+        if (op == 32 /* OpTypePointer */ && count == 4) pointee[w[1]] = w[3];
+        if (op == 30 /* OpTypeStruct */) members[w[1]] = Words(w + 2, w + count);
+        if (op == 72 /* OpMemberDecorate */ && count == 5 && w[3] == 35 /* Offset */)
+            offsets[{w[1], w[4]}] = w[2];
+        if (op == OpVariable && count >= 4 && w[3] == 9 /* PushConstant */) {
+            push_pointer = w[1];
+            push_var = w[2];
+        }
         if (op == OpCapability && count == 2) {
             uses |= w[1] == CapRayQuery;
             has_tracing_cap |= w[1] == CapRayTracing;
@@ -284,6 +301,25 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
             // Which scene the program means, if it was made from an address.
             uint32_t from = w[2];
             while (copy_of.count(from)) from = copy_of[from];
+            uint32_t member = 0;
+            auto pushed_member = [&]() -> bool {
+                           // From a binding that the pipeline fills from the push data?
+                           auto load = loaded.find(from);
+                           if (load == loaded.end() || !push_var) return false;
+                           const auto set = sets.find(load->second), at = bindings.find(load->second);
+                           if (set == sets.end() || at == bindings.end()) return false;
+                           for (const PushScene &p : pushed) {
+                               if (p.set != set->second || p.binding != at->second) continue;
+                               const uint32_t block = pointee[push_pointer];
+                               const auto it = offsets.find({block, p.offset});
+                               if (it == offsets.end() || it->second >= members[block].size() ||
+                                   members[block][it->second] != pair_type)
+                                   return false;
+                               member = it->second;
+                               return true;
+                           }
+                           return false;
+                       };
             uint32_t value = 0;
             auto made = address_of.find(from);
             if (made != address_of.end() && is_long.count(made->second)) {
@@ -292,6 +328,13 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
                     value = bound++;
                     emit(to, OpBitcast, {pair_type, value, made->second});
                 }
+            } else if (pushed_member()) {
+                const uint32_t pointer_type = bound++, index = bound++, pointer = bound++;
+                value = bound++;
+                emit(constants, 32 /* OpTypePointer */, {pointer_type, 9, pair_type});
+                emit(constants, OpConstant, {uint_type, index, member});
+                emit(to, 65 /* OpAccessChain */, {pointer_type, pointer, push_var, index});
+                emit(to, OpLoad, {pair_type, value, pointer});
             } else {
                 if (!no_address) {
                     no_address = bound++;

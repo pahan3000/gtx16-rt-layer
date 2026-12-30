@@ -7,5 +7,9 @@
 // Returns false (and leaves "out" alone) if the shader does not use ray query.
 // scene = 0: every ray misses (stage 3).
 // Otherwise rays are traced against the BVH in the buffer at that address (stage 4).
+// A scene binding the program fills with an address in its push data (descriptor heap).
+struct PushScene {
+    uint32_t set, binding, offset;  // offset: where in the push data the address is
+};
 bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
-                      uint64_t scene = 0);
+                      uint64_t scene = 0, const std::vector<PushScene> &pushed = {});
