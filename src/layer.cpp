@@ -29,7 +29,15 @@ std::mutex g_log_lock;  // protects the log file
 void logf(const char *fmt, ...) {
     std::lock_guard<std::mutex> guard(g_log_lock);
     const char *path = std::getenv("GTX16_LOG");
-    FILE *f = std::fopen(path && *path ? path : "gtx16_layer.log", "a");
+    const char *name = path && *path ? path : "gtx16_layer.log";
+    // Opening the file for every line was slow: keep it open, and flush so a crash loses nothing.
+    static FILE *f = nullptr;
+    static std::string opened;
+    if (!f || opened != name) {
+        if (f) std::fclose(f);
+        f = std::fopen(name, "a");
+        opened = name;
+    }
     if (!f) return;
     // Seconds since the first line, to see what happened just before a crash.
     static const auto start = std::chrono::steady_clock::now();
@@ -39,7 +47,7 @@ void logf(const char *fmt, ...) {
     std::vfprintf(f, fmt, args);
     va_end(args);
     std::fputc('\n', f);
-    std::fclose(f);
+    std::fflush(f);
 }
 
 struct InstanceData {

@@ -3,6 +3,7 @@
 #include "sort_shader.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -126,6 +127,9 @@ struct Capture {
     VkPipelineLayout builder_layout = VK_NULL_HANDLE;
     std::unordered_map<VkCommandBuffer, Bound> bound;
     std::unordered_map<VkAccelerationStructureKHR, Kept> kept;  // each object's triangles
+    // Objects left out, by reason, since the start. Reported at most once a second.
+    uint64_t no_slot = 0, no_triangles = 0, removed = 0;
+    std::chrono::steady_clock::time_point dropped_said{};
     VkBuffer work_buffer = VK_NULL_HANDLE;
     VkDeviceMemory work_memory = VK_NULL_HANDLE;
     uint64_t work = 0;
@@ -285,6 +289,22 @@ void restore(Capture &c, VkCommandBuffer cmd) {
 #endif
 }
 
+// Says how full the room for objects is. One line for every object left out was too slow.
+void report_dropped(Capture &c) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - c.dropped_said < std::chrono::seconds(1)) return;
+    c.dropped_said = now;
+    uint64_t triangles = 0;
+    std::unordered_set<uint32_t> counted;  // a copy shares its triangles: count them once
+    for (const auto &entry : c.kept)
+        if (counted.insert(entry.second.first).second) triangles += entry.second.count;
+    c.log("GPU scene full: left out so far: %llu (object limit), %llu (triangle limit); "
+          "kept %u of %u objects, %llu of %u triangles; objects removed so far: %llu",
+          (unsigned long long)c.no_slot, (unsigned long long)c.no_triangles,
+          (unsigned)c.kept.size(), kMaxObjects, (unsigned long long)triangles, kMaxKept,
+          (unsigned long long)c.removed);
+}
+
 // Records the GPU work that keeps the triangles of one object.
 void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
     c.kept.erase(build.to);
@@ -298,7 +318,11 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
         if (d.indexType != VK_INDEX_TYPE_NONE_KHR && d.indexType != VK_INDEX_TYPE_UINT16 &&
             d.indexType != VK_INDEX_TYPE_UINT32)
             why = "this index type is not supported yet";
-        if (g.range.primitiveCount > kMaxKept - total) why = "too many triangles";
+        if (!why && g.range.primitiveCount > kMaxKept - total) {
+            c.no_triangles++;
+            report_dropped(c);
+            return;
+        }
         if (why) {
             c.log("GPU scene: object not kept: %s", why);
             return;
@@ -306,8 +330,10 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
         total += g.range.primitiveCount;
     }
     if (!total) return;
-    if (c.kept.size() >= kMaxObjects || !room(c, total, first)) {
-        c.log("GPU scene: object not kept: no room left");
+    const bool slots_full = c.kept.size() >= kMaxObjects;
+    if (slots_full || !room(c, total, first)) {
+        (slots_full ? c.no_slot : c.no_triangles)++;
+        report_dropped(c);
         return;
     }
     c.kept[build.to] = {first, total};
@@ -596,7 +622,7 @@ HOOK(void, DestroyAccelerationStructureKHR)(VkDevice device, VkAccelerationStruc
     Capture &c = of(device);
     {
         std::lock_guard<std::mutex> guard(c.lock);
-        c.kept.erase(object);
+        c.removed += c.kept.erase(object);
         c.unbuilt.erase(object);
         for (Scene &scene : c.scenes)
             if (scene.of == object) scene.of = VK_NULL_HANDLE;
