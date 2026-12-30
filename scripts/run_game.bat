@@ -144,6 +144,24 @@ $events = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $bega
     ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName) $($_.Id): $($_.Message) $($_.Properties.Value -join ' ')" }
 if (-not $events) { $events = 'no graphics driver events' }
 $events | Set-Content -LiteralPath (Join-Path $logs 'windows_events.txt')
+# What Windows noted about the game itself closing by error.
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1002; StartTime = $began } -ErrorAction SilentlyContinue |
+    Where-Object { $_.Message -like "*$(Split-Path -Leaf $game)*" } |
+    ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.Message)" } |
+    Set-Content -LiteralPath (Join-Path $logs 'windows_app_errors.txt')
+# The game's own log and crash notes from this run (Unreal Engine games keep them in "Saved").
+$number = 0
+$places = foreach ($root in "$env:LOCALAPPDATA\*", $top, "$top\*") {
+    "$root\Saved\Logs\*.log"
+    "$root\Saved\Crashes\*\*.log"
+    "$root\Saved\Crashes\*\CrashContext.runtime-xml"
+}
+Get-ChildItem -Path $places -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $began } |
+    ForEach-Object {
+        $number++
+        Get-Content -LiteralPath $_.FullName -Tail 4000 | Set-Content -LiteralPath (Join-Path $logs "game_${number}_$($_.Name)")
+    }
 Compress-Archive -Path (Join-Path $logs '*') -DestinationPath $zip -Force
 Write-Host "Logs are in: $zip"
 exit 0

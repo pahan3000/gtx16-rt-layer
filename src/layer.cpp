@@ -12,8 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -51,7 +53,19 @@ struct InstanceData {
     PFN_vkGetPhysicalDeviceMemoryProperties2 memory2;
 };
 
+// The thread that keeps asking a device if it is still alive.
+struct Watch {
+    std::atomic<bool> stop{false}, done{false};
+};
+std::atomic<long long> g_last_picture{0};  // milliseconds; 0: none shown yet
+
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct DeviceData {
+    std::shared_ptr<Watch> watch;
     PFN_vkGetDeviceProcAddr gdpa;
     PFN_vkDestroyDevice destroy;
     PFN_vkCreateShaderModule create_shader;
@@ -162,6 +176,45 @@ void check_lost(VkDevice device, const DeviceData &data, VkResult result, const 
     crumbs_lost(device, call);
 }
 
+// The game can close before any of its own calls says "card lost". So ask all the time: the
+// status of a fence that is never signalled changes only when the card is lost.
+void start_watch(VkDevice device, DeviceData &data) {
+    auto create = (PFN_vkCreateFence)data.gdpa(device, "vkCreateFence");
+    auto status = (PFN_vkGetFenceStatus)data.gdpa(device, "vkGetFenceStatus");
+    auto destroy = (PFN_vkDestroyFence)data.gdpa(device, "vkDestroyFence");
+    const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    if (!create || !status || !destroy || create(device, &info, nullptr, &fence) != VK_SUCCESS) return;
+    data.watch = std::make_shared<Watch>();
+    // Detached: the game may end without destroying the device.
+    std::thread([device, fence, status, destroy, watch = data.watch, copy = data] {
+        long long said = 0;  // the picture after which we already reported a stall
+        while (!watch->stop) {
+            const VkResult result = status(device, fence);
+            if (result == VK_ERROR_DEVICE_LOST) {
+                check_lost(device, copy, result, "the layer's own watch");
+                break;
+            }
+            const long long last = g_last_picture;
+            if (last && last != said && now_ms() - last > 2000) {
+                said = last;
+                logf("no new picture for 2 seconds");
+                log_memory(copy);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        destroy(device, fence, nullptr);
+        watch->done = true;
+    }).detach();
+}
+
+void stop_watch(const DeviceData &data) {
+    if (!data.watch) return;
+    data.watch->stop = true;
+    for (int i = 0; i < 100 && !data.watch->done; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
 void check_pipeline(VkDevice device, const DeviceData &data, VkResult result, const char *kind) {
     static std::atomic<unsigned> failed{0};
     check_lost(device, data, result, kind);
@@ -236,6 +289,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     }
     const VkResult result = data.present(queue, info);
     check_lost(device, data, result, "vkQueuePresentKHR");
+    g_last_picture = now_ms();
     log_speed(data);
     return result;
 }
@@ -703,6 +757,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
         if (!data.scene) logf("could not make the scene buffer: every ray misses");
     }
     std::lock_guard<std::mutex> guard(g_lock);
+    start_watch(*out, data);
     g_devices[key(*out)] = data;
     return result;
 }
@@ -718,6 +773,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     logf("device destroyed (shader modules: %u, ray query shaders rewritten: %u)", data.shaders,
          data.ray_query_shaders);
     log_memory(data);
+    stop_watch(data);
     capture_destroy(data.capture);
     crumbs_forget_device(device);
     data.destroy(device, alloc);
