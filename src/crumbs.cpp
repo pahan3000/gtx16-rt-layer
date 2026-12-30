@@ -1,0 +1,269 @@
+#include "crumbs.h"
+
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+enum Kind { BindCompute, BindGraphics, BindRays, Dispatch, DispatchIndirect, TraceRays,
+            TraceRaysIndirect, Generated, SceneBuild };
+const char *const kKinds[] = {"set compute shader", "set graphics shaders", "set ray tracing shaders",
+                              "dispatch", "indirect dispatch", "trace rays", "indirect trace rays",
+                              "generated commands", "scene build (game's and our layer's)"};
+
+struct Crumb {
+    uint64_t number;
+    VkCommandBuffer cmd;
+    uint32_t pipeline;  // index into g_names
+    Kind kind;
+};
+constexpr size_t kRing = 1 << 18;  // the newest markers that can still be named
+
+struct Device {
+    LogFn log = nullptr;
+    PFN_vkCmdSetCheckpointNV set = nullptr;
+    PFN_vkGetQueueCheckpointDataNV get = nullptr;
+    std::vector<VkQueue> queues;
+    PFN_vkCmdBindPipeline bind = nullptr;
+    PFN_vkCmdDispatch dispatch = nullptr;
+    PFN_vkCmdDispatchIndirect indirect = nullptr;
+    PFN_vkCmdTraceRaysKHR rays = nullptr;
+    PFN_vkCmdTraceRaysIndirectKHR rays_indirect = nullptr;
+    PFN_vkCmdExecuteGeneratedCommandsEXT generated = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresKHR build = nullptr;
+};
+
+struct Bound {
+    uint32_t compute = 0, graphics = 0, rays = 0;
+};
+
+std::mutex g_lock;  // protects everything below
+std::unordered_map<void *, Device> g_devices;
+std::unordered_map<VkShaderModule, std::string> g_shaders;
+std::unordered_map<VkPipeline, uint32_t> g_pipelines;
+std::vector<std::string> g_names{"(unknown)"};
+std::unordered_map<VkCommandBuffer, Bound> g_bound;
+std::vector<Crumb> g_ring;
+uint64_t g_number = 0;
+
+template <typename T> void *key(T handle) { return *reinterpret_cast<void **>(handle); }
+
+Device device_of(VkCommandBuffer cmd) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    const Device &d = g_devices[key(cmd)];
+    Device out;  // without the queue list: this runs very often
+    out.set = d.set, out.bind = d.bind, out.dispatch = d.dispatch, out.indirect = d.indirect;
+    out.rays = d.rays, out.rays_indirect = d.rays_indirect, out.generated = d.generated;
+    out.build = d.build;
+    return out;
+}
+
+void mark(const Device &d, VkCommandBuffer cmd, Kind kind) {
+    uint64_t number;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const Bound &b = g_bound[cmd];
+        const uint32_t pipeline = kind == BindGraphics ? b.graphics
+                                  : kind == BindRays || kind == TraceRays || kind == TraceRaysIndirect ? b.rays
+                                  : kind == SceneBuild || kind == Generated ? 0
+                                                                            : b.compute;
+        number = ++g_number;
+        g_ring[number % kRing] = {number, cmd, kind == Generated ? b.compute : pipeline, kind};
+    }
+    d.set(cmd, reinterpret_cast<const void *>((uintptr_t)number));
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point,
+                                           VkPipeline pipeline) {
+    const Device d = device_of(cmd);
+    d.bind(cmd, point, pipeline);
+    Kind kind;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const auto found = g_pipelines.find(pipeline);
+        const uint32_t name = found == g_pipelines.end() ? 0 : found->second;
+        Bound &b = g_bound[cmd];
+        if (point == VK_PIPELINE_BIND_POINT_COMPUTE) b.compute = name, kind = BindCompute;
+        else if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) b.graphics = name, kind = BindGraphics;
+        else b.rays = name, kind = BindRays;
+    }
+    mark(d, cmd, kind);
+}
+VKAPI_ATTR void VKAPI_CALL CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
+    const Device d = device_of(cmd);
+    mark(d, cmd, Dispatch);
+    d.dispatch(cmd, x, y, z);
+}
+VKAPI_ATTR void VKAPI_CALL CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize at) {
+    const Device d = device_of(cmd);
+    mark(d, cmd, DispatchIndirect);
+    d.indirect(cmd, buffer, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdTraceRaysKHR(
+    VkCommandBuffer cmd, const VkStridedDeviceAddressRegionKHR *a,
+    const VkStridedDeviceAddressRegionKHR *b, const VkStridedDeviceAddressRegionKHR *c,
+    const VkStridedDeviceAddressRegionKHR *e, uint32_t w, uint32_t h, uint32_t depth) {
+    const Device d = device_of(cmd);
+    mark(d, cmd, TraceRays);
+    d.rays(cmd, a, b, c, e, w, h, depth);
+}
+VKAPI_ATTR void VKAPI_CALL CmdTraceRaysIndirectKHR(
+    VkCommandBuffer cmd, const VkStridedDeviceAddressRegionKHR *a,
+    const VkStridedDeviceAddressRegionKHR *b, const VkStridedDeviceAddressRegionKHR *c,
+    const VkStridedDeviceAddressRegionKHR *e, VkDeviceAddress at) {
+    const Device d = device_of(cmd);
+    mark(d, cmd, TraceRaysIndirect);
+    d.rays_indirect(cmd, a, b, c, e, at);
+}
+VKAPI_ATTR void VKAPI_CALL CmdExecuteGeneratedCommandsEXT(
+    VkCommandBuffer cmd, VkBool32 preprocessed, const VkGeneratedCommandsInfoEXT *info) {
+    const Device d = device_of(cmd);
+    mark(d, cmd, Generated);
+    d.generated(cmd, preprocessed, info);
+}
+VKAPI_ATTR void VKAPI_CALL CmdBuildAccelerationStructuresKHR(
+    VkCommandBuffer cmd, uint32_t count, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
+    const VkAccelerationStructureBuildRangeInfoKHR *const *ranges) {
+    const Device d = device_of(cmd);
+    mark(d, cmd, SceneBuild);
+    d.build(cmd, count, infos, ranges);
+}
+
+std::string code_name(const uint32_t *code, size_t bytes, bool ray) {
+    uint64_t hash = 1469598103934665603ull;  // FNV-1a: the same shader keeps the same name
+    for (size_t i = 0; code && i < bytes / 4; i++) hash = (hash ^ code[i]) * 1099511628211ull;
+    char text[96];
+    std::snprintf(text, sizeof(text), "shader %016llx (%u bytes%s)", (unsigned long long)hash,
+                  (unsigned)bytes, ray ? ", RAY QUERY" : "");
+    return text;
+}
+
+void report_one(LogFn log, const char *label, uint64_t number) {
+    const Crumb &c = g_ring[number % kRing];
+    if (c.number != number) log("crumb:   %s: marker %llu is too old to name", label, (unsigned long long)number);
+    else log("crumb:   %s: marker %llu, %s, %s", label, (unsigned long long)number, kKinds[c.kind],
+             g_names[c.pipeline].c_str());
+}
+
+}  // namespace
+
+void crumbs_device(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, LogFn log) {
+    Device d;
+    d.log = log;
+    d.set = (PFN_vkCmdSetCheckpointNV)gdpa(device, "vkCmdSetCheckpointNV");
+    d.get = (PFN_vkGetQueueCheckpointDataNV)gdpa(device, "vkGetQueueCheckpointDataNV");
+    if (!d.set || !d.get) return;
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_ring.resize(kRing);
+    g_devices[key(device)] = d;
+    log("crumb: crash tracking is on");
+}
+
+void crumbs_forget_device(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_devices.erase(key(device));
+    g_bound.clear();
+}
+
+void crumbs_queue(VkDevice device, VkQueue queue) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    const auto found = g_devices.find(key(device));
+    if (found == g_devices.end() || !queue) return;
+    for (VkQueue q : found->second.queues)
+        if (q == queue) return;
+    found->second.queues.push_back(queue);
+}
+
+void crumbs_shader(VkShaderModule module, const uint32_t *code, size_t bytes, bool ray) {
+    const std::string name = code_name(code, bytes, ray);
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_shaders[module] = name;
+}
+
+void crumbs_forget_shader(VkShaderModule module) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_shaders.erase(module);
+}
+
+std::string crumbs_stage(const VkPipelineShaderStageCreateInfo &stage) {
+    if (stage.module) {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const auto found = g_shaders.find(stage.module);
+        return found == g_shaders.end() ? "shader (unknown)" : found->second;
+    }
+    for (auto *s = (const VkBaseInStructure *)stage.pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            auto *info = (const VkShaderModuleCreateInfo *)s;
+            bool ray = false;  // OpCapability RayQueryKHR
+            for (size_t i = 5; i + 1 < info->codeSize / 4 && (info->pCode[i] & 0xffff) == 17 &&
+                               (info->pCode[i] >> 16) == 2; i += 2)
+                ray |= info->pCode[i + 1] == 4472;
+            return code_name(info->pCode, info->codeSize, ray);
+        }
+    return "shader (no code)";
+}
+
+void crumbs_pipeline(VkPipeline pipeline, const std::string &what) {
+    if (!pipeline) return;
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_pipelines[pipeline] = (uint32_t)g_names.size();
+    g_names.push_back(what);
+}
+
+PFN_vkVoidFunction crumbs_hook(VkDevice device, const char *name, PFN_vkVoidFunction below) {
+    if (!below) return below;
+    std::lock_guard<std::mutex> guard(g_lock);
+    const auto found = g_devices.find(key(device));
+    if (found == g_devices.end()) return below;
+    Device &d = found->second;
+#define TRACK(fn, field)                         \
+    if (!std::strcmp(name, "vk" #fn)) {          \
+        d.field = (PFN_vk##fn)below;             \
+        return (PFN_vkVoidFunction)fn;           \
+    }
+    TRACK(CmdBindPipeline, bind)
+    TRACK(CmdDispatch, dispatch)
+    TRACK(CmdDispatchIndirect, indirect)
+    TRACK(CmdTraceRaysKHR, rays)
+    TRACK(CmdTraceRaysIndirectKHR, rays_indirect)
+    TRACK(CmdExecuteGeneratedCommandsEXT, generated)
+    TRACK(CmdBuildAccelerationStructuresKHR, build)
+#undef TRACK
+    return below;
+}
+
+void crumbs_lost(VkDevice device) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    const auto found = g_devices.find(key(device));
+    if (found == g_devices.end()) return;
+    const Device &d = found->second;
+    d.log("crumb: ---- what the card was doing ----");
+    for (size_t q = 0; q < d.queues.size(); q++) {
+        uint32_t count = 0;
+        d.get(d.queues[q], &count, nullptr);
+        std::vector<VkCheckpointDataNV> data(count, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+        if (count) d.get(d.queues[q], &count, data.data());
+        uint64_t started = 0, finished = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            const uint64_t number = (uintptr_t)data[i].pCheckpointMarker;
+            if (data[i].stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) started = number;
+            if (data[i].stage == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) finished = number;
+        }
+        d.log("crumb: queue %u: %u markers", (unsigned)q, count);
+        if (finished) report_one(d.log, "last finished", finished);
+        if (started) report_one(d.log, "last started", started);
+        // Everything in between in the same command list may still have been running.
+        if (!started || !finished || started <= finished) continue;
+        const Crumb &last = g_ring[started % kRing];
+        if (last.number != started) continue;
+        unsigned shown = 0;
+        for (uint64_t n = started - 1; n > finished && shown < 12 && started - n < kRing; n--)
+            if (g_ring[n % kRing].number == n && g_ring[n % kRing].cmd == last.cmd) {
+                report_one(d.log, "maybe running", n);
+                shown++;
+            }
+    }
+}

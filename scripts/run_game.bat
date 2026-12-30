@@ -132,8 +132,8 @@ try {
 
 $log = $env:GTX16_LOG
 if (Test-Path -LiteralPath $log) {
-    Select-String -LiteralPath $log -Pattern 'GPU:', 'faked', 'rewritten', 'not read', 'not built', 'not kept', 'scene', 'LOST', 'FAILED', 'memory:' |
-        Select-Object -Last 25 | ForEach-Object { $_.Line }
+    Select-String -LiteralPath $log -Pattern 'GPU:', 'faked', 'rewritten', 'not read', 'not built', 'not kept', 'scene', 'LOST', 'FAILED', 'memory:', 'crumb' |
+        Select-Object -Last 60 | ForEach-Object { $_.Line }
 } else {
     Write-Host 'The layer was NOT loaded.'
 }

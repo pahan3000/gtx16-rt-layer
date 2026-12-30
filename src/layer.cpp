@@ -3,6 +3,7 @@
 #include <vulkan/vk_layer.h>
 
 #include "capture.h"
+#include "crumbs.h"
 #include "rayquery.h"
 
 #include <atomic>
@@ -58,6 +59,7 @@ struct DeviceData {
     PFN_vkCreateComputePipelines create_compute;
     PFN_vkCreateGraphicsPipelines create_graphics;
     PFN_vkCreateRayTracingPipelinesKHR create_ray_tracing;
+    VkDevice handle = VK_NULL_HANDLE;
     bool fake = false;  // this device was given our fake ray query
     Capture *capture = nullptr;  // reads the program's triangles
     uint64_t scene = 0;          // address of their BVH; 0: every ray misses
@@ -151,17 +153,18 @@ void log_memory(const DeviceData &data) {
 }
 
 // Only the first time: after that every call fails the same way.
-void check_lost(const DeviceData &data, VkResult result, const char *call) {
+void check_lost(VkDevice device, const DeviceData &data, VkResult result, const char *call) {
     static std::atomic<bool> said{false};
     if (result != VK_ERROR_DEVICE_LOST || said.exchange(true)) return;
     logf("GRAPHICS CARD LOST, first seen in %s (shader modules: %u, ray query rewritten: %u)", call,
          data.shaders, data.ray_query_shaders);
     log_memory(data);
+    crumbs_lost(device);
 }
 
-void check_pipeline(const DeviceData &data, VkResult result, const char *kind) {
+void check_pipeline(VkDevice device, const DeviceData &data, VkResult result, const char *kind) {
     static std::atomic<unsigned> failed{0};
-    check_lost(data, result, kind);
+    check_lost(device, data, result, kind);
     if (result < 0 && ++failed <= 20) logf("%s pipeline FAILED: %d", kind, (int)result);
 }
 
@@ -183,7 +186,7 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice device, const VkSemaphore
                                               uint64_t timeout) {
     const DeviceData data = device_of(device);
     const VkResult result = data.wait_semaphores(device, info, timeout);
-    check_lost(data, result, "vkWaitSemaphores");
+    check_lost(device, data, result, "vkWaitSemaphores");
     return result;
 }
 
@@ -191,18 +194,20 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, uint32_t count, co
                                              VkBool32 all, uint64_t timeout) {
     const DeviceData data = device_of(device);
     const VkResult result = data.wait_fences(device, count, fences, all, timeout);
-    check_lost(data, result, "vkWaitForFences");
+    check_lost(device, data, result, "vkWaitForFences");
     return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
     DeviceData data;
+    VkDevice device = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         data = g_devices[key(queue)];
+        device = data.handle;
     }
     const VkResult result = data.present(queue, info);
-    check_lost(data, result, "vkQueuePresentKHR");
+    check_lost(device, data, result, "vkQueuePresentKHR");
     // Memory use every 10 seconds, while pictures are shown.
     static std::atomic<long long> next{0};
     const long long now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -359,11 +364,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo *infos,
     const VkAllocationCallbacks *alloc, VkPipeline *out) {
     const DeviceData data = device_of(device);
+    std::vector<std::string> names(count);
+    for (uint32_t i = 0; i < count; i++) names[i] = "compute " + crumbs_stage(infos[i].stage);
     InlineShaders shaders;
     if (data.fake)
         for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.scene, infos[i].stage);
     const VkResult result = data.create_compute(device, cache, count, infos, alloc, out);
-    check_pipeline(data, result, "compute");
+    for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i]);
+    check_pipeline(device, data, result, "compute");
     return result;
 }
 
@@ -371,13 +379,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(
     VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo *infos,
     const VkAllocationCallbacks *alloc, VkPipeline *out) {
     const DeviceData data = device_of(device);
+    std::vector<std::string> names(count, "graphics");
+    for (uint32_t i = 0; i < count; i++)
+        for (uint32_t j = 0; infos[i].pStages && j < infos[i].stageCount; j++)
+            names[i] += " " + crumbs_stage(infos[i].pStages[j]);
     InlineShaders shaders;
     if (data.fake)
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; infos[i].pStages && j < infos[i].stageCount; j++)
                 shaders.patch(device, data.scene, infos[i].pStages[j]);
     const VkResult result = data.create_graphics(device, cache, count, infos, alloc, out);
-    check_pipeline(data, result, "graphics");
+    for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i]);
+    check_pipeline(device, data, result, "graphics");
     return result;
 }
 
@@ -387,6 +400,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRayTracingPipelinesKHR(
     VkPipeline *out) {
     const DeviceData data = device_of(device);
     // With a deferred operation the driver reads the code later, so it cannot be swapped here.
+    std::vector<std::string> names(count, "ray tracing");
+    for (uint32_t i = 0; i < count; i++)
+        for (uint32_t j = 0; j < infos[i].stageCount && j < 8; j++)
+            names[i] += " " + crumbs_stage(infos[i].pStages[j]);
     InlineShaders shaders;
     if (data.fake && !deferred)
         for (uint32_t i = 0; i < count; i++)
@@ -394,7 +411,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRayTracingPipelinesKHR(
                 shaders.patch(device, data.scene, infos[i].pStages[j]);
     const VkResult result =
         data.create_ray_tracing(device, deferred, cache, count, infos, alloc, out);
-    check_pipeline(data, result, "ray tracing");
+    for (uint32_t i = 0; result >= 0 && !deferred && i < count; i++) crumbs_pipeline(out[i], names[i]);
+    check_pipeline(device, data, result, "ray tracing");
     return result;
 }
 
@@ -567,6 +585,25 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
         logf("ray query: faked (%s)", triangle_mode() ? "program's triangles" : "every ray misses");
     }
 
+    // Crash tracking needs an NVIDIA extension: add it if the card has it.
+    uint32_t n = 0;
+    inst.enum_ext(gpu, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    inst.enum_ext(gpu, nullptr, &n, exts.data());
+    bool crumbs = false;
+    const char *off = std::getenv("GTX16_CRUMBS");
+    for (const auto &e : exts)
+        if (!std::strcmp(e.extensionName, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME))
+            crumbs = !off || *off != '0';
+    if (crumbs) {
+        bool asked = false;
+        for (const char *name : names)
+            asked |= !std::strcmp(name, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        if (!asked) names.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        changed.enabledExtensionCount = (uint32_t)names.size();
+        changed.ppEnabledExtensionNames = names.data();
+    }
+
     // Our scene buffer is read through its address, so that feature must be on.
     VkPhysicalDeviceBufferDeviceAddressFeatures address{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
@@ -603,12 +640,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     data.create_graphics = (PFN_vkCreateGraphicsPipelines)gdpa(*out, "vkCreateGraphicsPipelines");
     data.create_ray_tracing =
         (PFN_vkCreateRayTracingPipelinesKHR)gdpa(*out, "vkCreateRayTracingPipelinesKHR");
+    data.handle = *out;
     data.fake = fake;
     data.gpu = gpu;
-    uint32_t n = 0;
-    inst.enum_ext(gpu, nullptr, &n, nullptr);
-    std::vector<VkExtensionProperties> exts(n);
-    inst.enum_ext(gpu, nullptr, &n, exts.data());
+    if (crumbs) crumbs_device(*out, gdpa, logf);
     for (const auto &e : exts)
         if (!std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) data.memory2 = inst.memory2;
     data.allocate = (PFN_vkAllocateMemory)gdpa(*out, "vkAllocateMemory");
@@ -661,6 +696,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
          data.ray_query_shaders);
     log_memory(data);
     capture_destroy(data.capture);
+    crumbs_forget_device(device);
     data.destroy(device, alloc);
 }
 
@@ -716,6 +752,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
     if (!fake || !remove_ray_query(info->pCode, info->codeSize, changed, scene)) {
         if (fake && ray) logf("ray query shader #%u NOT rewritten: the driver gets it as it is", number);
         const VkResult result = next(device, info, alloc, out);
+        if (result == VK_SUCCESS) crumbs_shader(*out, info->pCode, info->codeSize, ray);
         if (result == VK_SUCCESS) {  // the handle may have belonged to a ray query module
             std::lock_guard<std::mutex> guard(g_lock);
             g_ray_code.erase(*out);
@@ -727,6 +764,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
     copy.pCode = changed.data();
     copy.codeSize = changed.size() * 4;
     const VkResult result = next(device, &copy, alloc, out);
+    if (result == VK_SUCCESS) crumbs_shader(*out, info->pCode, info->codeSize, ray);
     if (result == VK_SUCCESS) {  // replaces what an old module with this handle had
         std::lock_guard<std::mutex> guard(g_lock);
         g_ray_code[*out].assign(info->pCode, info->pCode + info->codeSize / 4);
@@ -743,7 +781,23 @@ VKAPI_ATTR void VKAPI_CALL DestroyShaderModule(VkDevice device, VkShaderModule m
         next = g_devices[key(device)].destroy_shader;
         g_ray_code.erase(module);
     }
+    crumbs_forget_shader(module);
     next(device, module, alloc);
+}
+
+// The queues are needed to ask what they were doing when the card was lost.
+VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice device, uint32_t family, uint32_t index,
+                                          VkQueue *out) {
+    auto next = (PFN_vkGetDeviceQueue)device_of(device).gdpa(device, "vkGetDeviceQueue");
+    next(device, family, index, out);
+    crumbs_queue(device, *out);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *info,
+                                           VkQueue *out) {
+    auto next = (PFN_vkGetDeviceQueue2)device_of(device).gdpa(device, "vkGetDeviceQueue2");
+    next(device, info, out);
+    crumbs_queue(device, *out);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceLayerProperties(uint32_t *count,
@@ -820,9 +874,15 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
         next = g_devices[key(device)].gdpa;
         capturing = g_devices[key(device)].capture != nullptr;
     }
-    if (capturing)
-        if (PFN_vkVoidFunction hook = capture_hook(wanted))
-            return next(device, wanted) ? hook : nullptr;
+    PFN_vkVoidFunction hook = capturing ? capture_hook(wanted) : nullptr;
+    // Crash tracking goes on top of the scene capture, or straight on the driver.
+    PFN_vkVoidFunction below = next(device, wanted);
+    if (hook && below) below = hook;
+    const PFN_vkVoidFunction tracked = crumbs_hook(device, wanted, below);
+    if (tracked != below) return tracked;
+    if (hook) return below;
+    HOOK("vkGetDeviceQueue", GetDeviceQueue);
+    HOOK("vkGetDeviceQueue2", GetDeviceQueue2);
     HOOK("vkGetDeviceProcAddr", GetDeviceProcAddr);
     HOOK("vkDestroyDevice", DestroyDevice);
     HOOK("vkCreateShaderModule", CreateShaderModule);
