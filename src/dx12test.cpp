@@ -173,13 +173,20 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         barrier(list, built[i]);
     }
     auto trace = [&](D3D12_GPU_VIRTUAL_ADDRESS scene,
-                     const D3D12_GPU_DESCRIPTOR_HANDLE *table = nullptr) {
+                     const D3D12_GPU_DESCRIPTOR_HANDLE *table = nullptr,
+                     const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *between = nullptr) {
         list->SetComputeRootSignature(root);
         list->SetPipelineState(pipeline);
         if (table) list->SetComputeRootDescriptorTable(0, *table);
         else list->SetComputeRootShaderResourceView(0, scene);
         list->SetComputeRootUnorderedAccessView(1, results->GetGPUVirtualAddress());
         list->Dispatch(4, 1, 1);
+        if (between) {  // build, then search again without setting anything a second time
+            barrier(list, results);
+            list->BuildRaytracingAccelerationStructure(between, 0, nullptr);
+            barrier(list, built[2]);
+            list->Dispatch(4, 1, 1);
+        }
         D3D12_RESOURCE_BARRIER to_copy = {};
         to_copy.Transition = {results, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                               D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -269,6 +276,9 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         OK(fence->SetEventOnCompletion(which + 3, nullptr));
         OK(check(which ? "of the second scene" : "of the first scene", which ? moved : none));
     }
+    ID3D12RootSignature *const direct_root = root;
+    ID3D12PipelineState *const direct_pipeline = pipeline;
+
     // The same two scenes through a descriptor table. The shader is the same; only the way the
     // program hands it the scene differs.
     D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
@@ -308,6 +318,27 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         OK(fence->SetEventOnCompletion(which + 5, nullptr));
         OK(check(which ? "of the second scene, through a table" : "of the first scene, through a table",
                  which ? moved : none));
+    }
+    // Games build scenes between two searches and expect their settings to still be there.
+    // The first scene is rebuilt each time with the objects elsewhere, so old answers fail.
+    ID3D12RootSignature *const table_root = root;
+    ID3D12PipelineState *const table_pipeline = pipeline;
+    auto rebuilt = builds[2];
+    rebuilt.Inputs.InstanceDescs = moved_instances->GetGPUVirtualAddress();
+    for (int which = 0; which < 2; which++) {
+        root = which ? table_root : direct_root;  // trace() uses these two
+        pipeline = which ? table_pipeline : direct_pipeline;
+        OK(list->Reset(memory, pipeline));
+        if (which) list->SetDescriptorHeaps(1, &heap);
+        trace(builds[2].DestAccelerationStructureData, which ? &first : nullptr,
+              which ? &builds[2] : &rebuilt);
+        OK(list->Close());
+        ID3D12CommandList *const lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        OK(queue->Signal(fence, which + 7));
+        OK(fence->SetEventOnCompletion(which + 7, nullptr));
+        OK(check(which ? "after a build in between, through a table" : "after a build in between",
+                 which ? none : moved));
     }
     return wrong == 0 ? 0 : fail("the traced rays are wrong");  // the process ends next
 #undef OK

@@ -63,6 +63,11 @@ struct Pushed {
 struct Bound {
     VkPipeline pipeline = VK_NULL_HANDLE;
     std::vector<Pushed> pushed;
+#ifdef VK_EXT_descriptor_heap
+    // With a descriptor heap: the heaps and the push data.
+    VkBindHeapInfoEXT heaps[2] = {};  // resources, samplers; sType 0: not bound
+    std::vector<char> data;
+#endif
 };
 struct BuildPush {  // as in build.comp
     uint64_t scene, work, vertices, indices, instances;
@@ -104,6 +109,8 @@ struct Capture {
     FIELD(CmdBindPipeline) FIELD(CmdPushConstants)
 #ifdef VK_EXT_descriptor_heap
     PFN_vkCmdBindResourceHeapEXT CmdBindResourceHeapEXT = nullptr;
+    PFN_vkCmdBindSamplerHeapEXT CmdBindSamplerHeapEXT = nullptr;
+    PFN_vkCmdPushDataEXT CmdPushDataEXT = nullptr;
 #endif
     FIELD(CmdPushConstants2KHR)
     FIELD(CreateQueryPool) FIELD(DestroyQueryPool) FIELD(CmdResetQueryPool)
@@ -265,6 +272,17 @@ void restore(Capture &c, VkCommandBuffer cmd) {
     if (was.pipeline) c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, was.pipeline);
     for (const Pushed &p : was.pushed)
         c.CmdPushConstants(cmd, p.layout, p.stages, p.offset, (uint32_t)p.bytes.size(), p.bytes.data());
+#ifdef VK_EXT_descriptor_heap
+    // Our own push constants made the program's heaps and push data invalid: give them back.
+    if (was.heaps[0].sType) c.CmdBindResourceHeapEXT(cmd, &was.heaps[0]);
+    if (was.heaps[1].sType) c.CmdBindSamplerHeapEXT(cmd, &was.heaps[1]);
+    if (!was.data.empty()) {
+        VkPushDataInfoEXT info{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+        info.data.address = was.data.data();
+        info.data.size = was.data.size();
+        c.CmdPushDataEXT(cmd, &info);
+    }
+#endif
 }
 
 // Records the GPU work that keeps the triangles of one object.
@@ -530,6 +548,12 @@ HOOK(void, CmdPushConstants2KHR)(VkCommandBuffer cmd, const VkPushConstantsInfoK
 HOOK(void, CmdBindResourceHeapEXT)(VkCommandBuffer cmd, const VkBindHeapInfoEXT *info) {
     Capture &c = of(cmd);
     c.CmdBindResourceHeapEXT(cmd, info);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        VkBindHeapInfoEXT &kept = c.bound[cmd].heaps[0];
+        kept = *info;
+        kept.pNext = nullptr;
+    }
     const uint64_t heap[2] = {info->heapRange.address, 0};
     full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -537,8 +561,28 @@ HOOK(void, CmdBindResourceHeapEXT)(VkCommandBuffer cmd, const VkBindHeapInfoEXT 
     full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
 }
-#endif
 
+HOOK(void, CmdBindSamplerHeapEXT)(VkCommandBuffer cmd, const VkBindHeapInfoEXT *info) {
+    Capture &c = of(cmd);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        VkBindHeapInfoEXT &kept = c.bound[cmd].heaps[1];
+        kept = *info;
+        kept.pNext = nullptr;
+    }
+    c.CmdBindSamplerHeapEXT(cmd, info);
+}
+HOOK(void, CmdPushDataEXT)(VkCommandBuffer cmd, const VkPushDataInfoEXT *info) {
+    Capture &c = of(cmd);
+    {
+        std::lock_guard<std::mutex> guard(c.lock);
+        std::vector<char> &data = c.bound[cmd].data;
+        if (data.size() < info->offset + info->data.size) data.resize(info->offset + info->data.size);
+        std::memcpy(data.data() + info->offset, info->data.address, info->data.size);
+    }
+    c.CmdPushDataEXT(cmd, info);
+}
+#endif
 HOOK(VkDeviceAddress, GetAccelerationStructureDeviceAddressKHR)(
     VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *info) {
     Capture &c = of(device);
@@ -697,6 +741,9 @@ PFN_vkVoidFunction capture_hook(const char *name) {
 #ifdef VK_EXT_descriptor_heap
     if (!std::strcmp(name, "vkCmdBindResourceHeapEXT"))
         return (PFN_vkVoidFunction)CmdBindResourceHeapEXT;
+    if (!std::strcmp(name, "vkCmdBindSamplerHeapEXT"))
+        return (PFN_vkVoidFunction)CmdBindSamplerHeapEXT;
+    if (!std::strcmp(name, "vkCmdPushDataEXT")) return (PFN_vkVoidFunction)CmdPushDataEXT;
 #endif
 #define MATCH(n, fn) \
     if (!std::strcmp(name, "vk" n)) return (PFN_vkVoidFunction)fn;
@@ -723,7 +770,7 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     LOAD(DestroyPipeline) LOAD(CmdDispatch) LOAD(CmdDispatchIndirect) LOAD(CmdUpdateBuffer)
     LOAD(CmdBindPipeline) LOAD(CmdPushConstants)
 #ifdef VK_EXT_descriptor_heap
-    LOAD(CmdBindResourceHeapEXT)
+    LOAD(CmdBindResourceHeapEXT) LOAD(CmdBindSamplerHeapEXT) LOAD(CmdPushDataEXT)
 #endif
     LOAD(CmdPushConstants2KHR)
     LOAD(CreateQueryPool) LOAD(DestroyQueryPool) LOAD(CmdResetQueryPool)
