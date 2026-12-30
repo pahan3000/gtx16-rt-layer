@@ -550,8 +550,7 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     timed = time_start(c, cmd, kBoxes);
     push.objects = sorted;               // in these steps: whether the keys are in order
     step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
-    // A level for every bit of a key (30) and of a leaf number (19).
-    for (int level = 0; level < 49; level++) step(c, cmd, push, 5, 0, 16);
+    step(c, cmd, push, 5, 0, 16);        // the boxes of the nodes above the leaves
     time_end(c, cmd, timed);
     // Tell the shaders where the scene of this acceleration structure is.
     VkAccelerationStructureDeviceAddressInfoKHR where{
