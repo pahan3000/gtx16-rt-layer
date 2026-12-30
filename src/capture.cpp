@@ -84,7 +84,7 @@ struct Capture {
     VkPhysicalDeviceMemoryProperties types;
 #define FIELD(n) PFN_vk##n n = nullptr;
     CALLS(FIELD)
-    FIELD(AllocateMemory) FIELD(FreeMemory) FIELD(MapMemory) FIELD(CreateBuffer)
+    FIELD(AllocateMemory) FIELD(FreeMemory) FIELD(CreateBuffer)
     FIELD(DestroyBuffer) FIELD(BindBufferMemory) FIELD(GetBufferDeviceAddress)
     FIELD(GetBufferMemoryRequirements) FIELD(CmdPipelineBarrier)
     FIELD(CreateShaderModule) FIELD(DestroyShaderModule)
@@ -112,7 +112,6 @@ struct Capture {
     std::unordered_map<uint64_t, VkAccelerationStructureKHR> objects;  // by device address
     VkBuffer scene_buffer = VK_NULL_HANDLE;
     VkDeviceMemory scene_memory = VK_NULL_HANDLE;
-    float *scene = nullptr;  // the BVH; the CPU only clears it
     uint64_t address = 0;
 };
 
@@ -516,6 +515,55 @@ HOOK(void, CmdBuildAccelerationStructuresKHR)(
 }
 }  // namespace
 
+// The scene is in memory the CPU cannot see, so the GPU clears its header: no triangles yet,
+// every ray misses. Sent once, before the program has the device.
+static bool clear_scene(Capture &c, PFN_vkGetDeviceProcAddr gdpa, uint32_t family,
+                        PFN_vkSetDeviceLoaderData set_loader_data) {
+#define GET(n) const auto n = (PFN_vk##n)gdpa(c.device, "vk" #n)
+    GET(GetDeviceQueue);
+    GET(CreateCommandPool);
+    GET(DestroyCommandPool);
+    GET(AllocateCommandBuffers);
+    GET(BeginCommandBuffer);
+    GET(EndCommandBuffer);
+    GET(CmdFillBuffer);
+    GET(QueueSubmit);
+    GET(QueueWaitIdle);
+#undef GET
+    VkQueue queue = VK_NULL_HANDLE;
+    GetDeviceQueue(c.device, family, 0, &queue);
+    VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pool_info.queueFamilyIndex = family;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    if (!queue || set_loader_data(c.device, queue) != VK_SUCCESS ||
+        CreateCommandPool(c.device, &pool_info, nullptr, &pool) != VK_SUCCESS)
+        return false;
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = pool;
+    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bool ok = AllocateCommandBuffers(c.device, &allocate, &cmd) == VK_SUCCESS &&
+              set_loader_data(c.device, cmd) == VK_SUCCESS &&
+              BeginCommandBuffer(cmd, &begin) == VK_SUCCESS;
+    if (ok) {
+        CmdFillBuffer(cmd, c.scene_buffer, 0, 16, 0);
+        full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        ok = EndCommandBuffer(cmd) == VK_SUCCESS &&
+             QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+             QueueWaitIdle(queue) == VK_SUCCESS;
+    }
+    DestroyCommandPool(c.device, pool, nullptr);
+    return ok;
+}
+
 PFN_vkVoidFunction capture_hook(const char *name) {
     // To put the program's state back after our own GPU work.
     if (!std::strcmp(name, "vkCmdBindPipeline")) return (PFN_vkVoidFunction)CmdBindPipeline;
@@ -530,7 +578,8 @@ PFN_vkVoidFunction capture_hook(const char *name) {
 }
 
 Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
-                        const VkPhysicalDeviceMemoryProperties &memory, float tick, LogFn log) {
+                        const VkPhysicalDeviceMemoryProperties &memory, float tick, LogFn log,
+                        uint32_t family, PFN_vkSetDeviceLoaderData set_loader_data) {
     auto *c = new Capture;
     c->device = device;
     c->log = log;
@@ -538,7 +587,7 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     c->tick = tick;
 #define LOAD(n) c->n = (PFN_vk##n)gdpa(device, "vk" #n);
     CALLS(LOAD)
-    LOAD(AllocateMemory) LOAD(FreeMemory) LOAD(MapMemory) LOAD(CreateBuffer)
+    LOAD(AllocateMemory) LOAD(FreeMemory) LOAD(CreateBuffer)
     LOAD(DestroyBuffer) LOAD(BindBufferMemory) LOAD(GetBufferDeviceAddress)
     LOAD(GetBufferMemoryRequirements) LOAD(CmdPipelineBarrier)
     LOAD(CreateShaderModule) LOAD(DestroyShaderModule)
@@ -567,39 +616,35 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
         allocate.allocationSize = need.size;
-        const VkMemoryPropertyFlags wanted =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        auto find = [&](VkMemoryPropertyFlags flags_wanted) {
+        // Normal graphics card memory. Not the small part the CPU can also see: a game may
+        // have no room left there. Any other memory only if this fails.
+        auto find = [&](VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags unwanted) {
             uint32_t type = 0;
             while (type < memory.memoryTypeCount &&
                    !((need.memoryTypeBits >> type & 1) &&
-                     (memory.memoryTypes[type].propertyFlags & flags_wanted) == flags_wanted))
+                     (memory.memoryTypes[type].propertyFlags & wanted) == wanted &&
+                     !(memory.memoryTypes[type].propertyFlags & unwanted)))
                 type++;
             return type;
         };
-        void *p = nullptr;
-        // The scene is much faster in graphics card memory. The CPU still
-        // has to see it once, so it needs memory that is both. Fall back if there is none.
-        bool allocated = false;
-        allocate.memoryTypeIndex = find(wanted | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        allocated = allocate.memoryTypeIndex < memory.memoryTypeCount &&
-                    c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS;
-        c->log(allocated ? "scene is in graphics card memory"
-                         : "scene did NOT fit in graphics card memory: this will be slow");
-        if (!allocated) {
-            allocate.memoryTypeIndex = find(wanted);
-            allocated = c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS;
-        }
+        auto take = [&](uint32_t type) {
+            allocate.memoryTypeIndex = type;
+            return type < memory.memoryTypeCount &&
+                   c->AllocateMemory(device, &allocate, nullptr, &c->scene_memory) == VK_SUCCESS;
+        };
+        bool local = take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ||
+                     take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0));  // e.g. shared memory
+        const bool allocated = local || take(find(0, 0));
+        c->log(local ? "scene is in graphics card memory"
+                     : "scene did NOT fit in graphics card memory: this will be slow");
         ok = allocated &&
              c->BindBufferMemory(device, c->scene_buffer, c->scene_memory, 0) == VK_SUCCESS &&
-             c->MapMemory(device, c->scene_memory, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS;
+             clear_scene(*c, gdpa, family, set_loader_data);
         if (ok) {
             const uint32_t type = allocate.memoryTypeIndex;
             c->log("GPU scene buffer: %.1f MiB, memory type %u, heap %u, flags 0x%x",
                    double(need.size) / (1024.0 * 1024.0), type,
                    memory.memoryTypes[type].heapIndex, memory.memoryTypes[type].propertyFlags);
-            c->scene = (float *)p;
-            c->scene[0] = 0;  // no triangles yet: every ray misses
             VkBufferDeviceAddressInfo where{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
             where.buffer = c->scene_buffer;
             c->address = c->GetBufferDeviceAddress(device, &where);

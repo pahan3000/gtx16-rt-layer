@@ -404,6 +404,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
         std::lock_guard<std::mutex> guard(g_lock);
         inst = g_instances[key(gpu)];
     }
+    // For the queue and command buffer we make ourselves.
+    PFN_vkSetDeviceLoaderData set_loader_data = nullptr;
+    for (auto *s = (const VkLayerDeviceCreateInfo *)info->pNext; s;
+         s = (const VkLayerDeviceCreateInfo *)s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+            s->function == VK_LOADER_DATA_CALLBACK)
+            set_loader_data = s->u.pfnSetDeviceLoaderData;
     PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr gdpa = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
@@ -496,8 +503,26 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
         inst.memory(gpu, &memory);
         VkPhysicalDeviceProperties about{};
         if (inst.props) inst.props(gpu, &about);
-        data.capture = capture_create(*out, gdpa, memory, about.limits.timestampPeriod, logf);
-        data.scene = capture_address(data.capture);
+        // One of the program's queue families that can clear a buffer.
+        auto families_of = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(
+            inst.instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+        uint32_t count = 0;
+        families_of(gpu, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        families_of(gpu, &count, families.data());
+        const VkQueueFlags can =
+            VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+        uint32_t family = UINT32_MAX;
+        for (uint32_t i = 0; i < info->queueCreateInfoCount && family == UINT32_MAX; i++) {
+            const auto &q = info->pQueueCreateInfos[i];
+            if (!q.flags && q.queueFamilyIndex < count && (families[q.queueFamilyIndex].queueFlags & can))
+                family = q.queueFamilyIndex;
+        }
+        if (set_loader_data && family != UINT32_MAX) {
+            data.capture = capture_create(*out, gdpa, memory, about.limits.timestampPeriod, logf,
+                                          family, set_loader_data);
+            data.scene = capture_address(data.capture);
+        }
         if (!data.scene) logf("could not make the scene buffer: every ray misses");
     }
     std::lock_guard<std::mutex> guard(g_lock);

@@ -3,13 +3,15 @@
 // at once, secondary command buffers, and keeping the BVH unchanged while the GPU still reads it.
 #pragma once
 #include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
 
 struct Capture;
 using LogFn = void (*)(const char *, ...);
 
 // Makes the buffer that the shader reads. capture_address is 0 if that failed.
 Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
-                        const VkPhysicalDeviceMemoryProperties &memory, float tick, LogFn log);
+                        const VkPhysicalDeviceMemoryProperties &memory, float tick, LogFn log,
+                        uint32_t family, PFN_vkSetDeviceLoaderData set_loader_data);
 void capture_destroy(Capture *capture);
 uint64_t capture_address(const Capture *capture);  // where the shader finds the BVH
 // Our version of a device function, or null if we do not watch it.
