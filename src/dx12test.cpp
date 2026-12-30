@@ -44,7 +44,8 @@ static void barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *buffer) {
 }
 
 // Builds the scene, traces the rays twice (the objects move in between) and checks them.
-// Then the same with two scenes that exist at once.
+// Then the same with two scenes that exist at once, first given to the shader directly and
+// then through a descriptor table, as games often do.
 static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize) {
 #define OK(call) \
     if (HRESULT r = (call); FAILED(r)) return fail(#call, r)
@@ -171,10 +172,12 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         list->BuildRaytracingAccelerationStructure(&builds[i], 0, nullptr);
         barrier(list, built[i]);
     }
-    auto trace = [&](D3D12_GPU_VIRTUAL_ADDRESS scene) {
+    auto trace = [&](D3D12_GPU_VIRTUAL_ADDRESS scene,
+                     const D3D12_GPU_DESCRIPTOR_HANDLE *table = nullptr) {
         list->SetComputeRootSignature(root);
         list->SetPipelineState(pipeline);
-        list->SetComputeRootShaderResourceView(0, scene);
+        if (table) list->SetComputeRootDescriptorTable(0, *table);
+        else list->SetComputeRootShaderResourceView(0, scene);
         list->SetComputeRootUnorderedAccessView(1, results->GetGPUVirtualAddress());
         list->Dispatch(4, 1, 1);
         D3D12_RESOURCE_BARRIER to_copy = {};
@@ -265,6 +268,46 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         OK(queue->Signal(fence, which + 3));
         OK(fence->SetEventOnCompletion(which + 3, nullptr));
         OK(check(which ? "of the second scene" : "of the first scene", which ? moved : none));
+    }
+    // The same two scenes through a descriptor table. The shader is the same; only the way the
+    // program hands it the scene differs.
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    params[0] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1, &range};
+    OK(serialize(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+    OK(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                   IID_PPV_ARGS(&root)));
+    pipeline_desc.pRootSignature = root;
+    OK(device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline)));
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+                                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    ID3D12DescriptorHeap *heap = nullptr;
+    OK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap)));
+    const UINT step = device->GetDescriptorHandleIncrementSize(heap_desc.Type);
+    D3D12_CPU_DESCRIPTOR_HANDLE write = heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE first = heap->GetGPUDescriptorHandleForHeapStart();
+    for (int which = 0; which < 2; which++) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
+        view.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.RaytracingAccelerationStructure.Location =
+            (which ? second : builds[2]).DestAccelerationStructureData;
+        device->CreateShaderResourceView(nullptr, &view, write);
+        write.ptr += step;
+    }
+    for (int which = 0; which < 2; which++) {
+        OK(list->Reset(memory, pipeline));
+        list->SetDescriptorHeaps(1, &heap);
+        const D3D12_GPU_DESCRIPTOR_HANDLE at = {first.ptr + which * step};
+        trace(0, &at);
+        OK(list->Close());
+        ID3D12CommandList *const lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        OK(queue->Signal(fence, which + 5));
+        OK(fence->SetEventOnCompletion(which + 5, nullptr));
+        OK(check(which ? "of the second scene, through a table" : "of the first scene, through a table",
+                 which ? moved : none));
     }
     return wrong == 0 ? 0 : fail("the traced rays are wrong");  // the process ends next
 #undef OK

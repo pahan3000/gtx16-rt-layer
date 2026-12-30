@@ -211,15 +211,51 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     return result;
 }
 
-// Some programs put the shader code inside the pipeline instead of a shader module.
-// This swaps in the new code for one call and puts the old code back afterwards.
 // The original code of ray query modules: a pipeline may need it rewritten differently.
 std::unordered_map<VkShaderModule, std::vector<uint32_t>> g_ray_code;  // guarded by g_lock
+
+#ifdef VK_EXT_descriptor_heap
+// Following a descriptor table needs to know what a scene's descriptor holds on this card.
+// Logs the first few next to the address they were made from.
+VKAPI_ATTR VkResult VKAPI_CALL WriteResourceDescriptorsEXT(
+    VkDevice device, uint32_t count, const VkResourceDescriptorInfoEXT *resources,
+    const VkHostAddressRangeEXT *descriptors) {
+    PFN_vkGetDeviceProcAddr gdpa;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        gdpa = g_devices[key(device)].gdpa;
+    }
+    auto next = (PFN_vkWriteResourceDescriptorsEXT)gdpa(device, "vkWriteResourceDescriptorsEXT");
+    const VkResult result = next(device, count, resources, descriptors);
+    static std::atomic<int> shown{0};
+    for (uint32_t i = 0; result == VK_SUCCESS && i < count; i++) {
+        if (resources[i].type != VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) continue;
+        const VkDeviceAddressRangeEXT *range = resources[i].data.pAddressRange;
+        if (!range || !range->address || shown++ >= 8) continue;
+        uint64_t held[2] = {};
+        std::memcpy(held, descriptors[i].address, descriptors[i].size < 16 ? descriptors[i].size : 16);
+        logf("scene descriptor: address %llx, %u bytes, holds %llx %llx",
+             (unsigned long long)range->address, (unsigned)descriptors[i].size,
+             (unsigned long long)held[0], (unsigned long long)held[1]);
+    }
+    return result;
+}
+#endif
 
 // Which scene bindings does this stage fill with an address from its push data? That is how
 // vkd3d-proton passes a DirectX 12 root parameter when it uses the descriptor heap.
 std::vector<PushScene> pushed_scenes(const VkPipelineShaderStageCreateInfo &stage) {
     std::vector<PushScene> found;
+    bool ray;  // only shaders with ray query are worth a line in the log
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        ray = g_ray_code.count(stage.module) != 0;
+    }
+    for (auto *s = (const VkBaseInStructure *)stage.pNext; s && !ray; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            auto *info = (const VkShaderModuleCreateInfo *)s;
+            ray = uses_ray_query(info->pCode, info->codeSize);
+        }
 #ifdef VK_EXT_descriptor_heap
     for (auto *s = (const VkBaseInStructure *)stage.pNext; s; s = s->pNext) {
         if (s->sType != VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) continue;
@@ -228,9 +264,15 @@ std::vector<PushScene> pushed_scenes(const VkPipelineShaderStageCreateInfo &stag
             const auto &m = info->pMappings[i];
             if (!(m.resourceMask & VK_SPIRV_RESOURCE_TYPE_ACCELERATION_STRUCTURE_BIT_EXT)) continue;
             if (m.source != VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT) {
-                logf("scene binding %u.%u comes from descriptor source %d: not followed yet, "
-                     "the scene built last is searched",
-                     m.descriptorSet, m.firstBinding, (int)m.source);
+                const auto &d = m.sourceData.pushIndex;
+                if (ray && m.source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT)
+                    logf("scene binding %u.%u comes from a descriptor table: not followed yet "
+                         "(heap offset %u, push offset %u, index stride %u, array stride %u)",
+                         m.descriptorSet, m.firstBinding, d.heapOffset, d.pushOffset,
+                         d.heapIndexStride, d.heapArrayStride);
+                else if (ray)
+                    logf("scene binding %u.%u comes from descriptor source %d: not followed yet",
+                         m.descriptorSet, m.firstBinding, (int)m.source);
                 continue;
             }
             for (uint32_t k = 0; k < m.bindingCount && k < 16; k++)
@@ -763,6 +805,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
                                                               : nullptr;
     }
     HOOK("vkCreateGraphicsPipelines", CreateGraphicsPipelines);
+#ifdef VK_EXT_descriptor_heap
+    if (!std::strcmp(wanted, "vkWriteResourceDescriptorsEXT"))  // only if the card has it
+        return next(device, wanted) ? (PFN_vkVoidFunction)WriteResourceDescriptorsEXT : nullptr;
+#endif
     HOOK("vkAllocateMemory", AllocateMemory);
     if (!std::strcmp(wanted, "vkWaitForFences")) return (PFN_vkVoidFunction)WaitForFences;
     if (!std::strcmp(wanted, "vkWaitSemaphores") || !std::strcmp(wanted, "vkWaitSemaphoresKHR"))
