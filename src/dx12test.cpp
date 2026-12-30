@@ -1,5 +1,6 @@
 // Starts DirectX 12 through the d3d12.dll next to this program (vkd3d-proton), builds two
 // placed objects, traces 256 rays with ray query and compares every answer with the CPU.
+// Then it builds a second scene and searches both, each by its own address.
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -43,6 +44,7 @@ static void barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *buffer) {
 }
 
 // Builds the scene, traces the rays twice (the objects move in between) and checks them.
+// Then the same with two scenes that exist at once.
 static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize) {
 #define OK(call) \
     if (HRESULT r = (call); FAILED(r)) return fail(#call, r)
@@ -169,33 +171,30 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         list->BuildRaytracingAccelerationStructure(&builds[i], 0, nullptr);
         barrier(list, built[i]);
     }
-    list->SetComputeRootSignature(root);
-    list->SetPipelineState(pipeline);
-    list->SetComputeRootShaderResourceView(0, builds[2].DestAccelerationStructureData);
-    list->SetComputeRootUnorderedAccessView(1, results->GetGPUVirtualAddress());
-    list->Dispatch(4, 1, 1);
-    D3D12_RESOURCE_BARRIER to_copy = {};
-    to_copy.Transition = {results, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE};
-    list->ResourceBarrier(1, &to_copy);
-    list->CopyBufferRegion(readback, 0, results, 0, size);
-    std::swap(to_copy.Transition.StateBefore, to_copy.Transition.StateAfter);
-    list->ResourceBarrier(1, &to_copy);
+    auto trace = [&](D3D12_GPU_VIRTUAL_ADDRESS scene) {
+        list->SetComputeRootSignature(root);
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootShaderResourceView(0, scene);
+        list->SetComputeRootUnorderedAccessView(1, results->GetGPUVirtualAddress());
+        list->Dispatch(4, 1, 1);
+        D3D12_RESOURCE_BARRIER to_copy = {};
+        to_copy.Transition = {results, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1, &to_copy);
+        list->CopyBufferRegion(readback, 0, results, 0, size);
+        std::swap(to_copy.Transition.StateBefore, to_copy.Transition.StateAfter);
+        list->ResourceBarrier(1, &to_copy);
+    };
+    trace(builds[2].DestAccelerationStructureData);
     OK(list->Close());
 
     ID3D12Fence *fence = nullptr;
     OK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
     int wrong = 0;
-    for (int frame = 0; frame < 2; frame++) {
-        const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
-        for (int i = 0; i < 2; i++)
-            for (int k = 0; k < 3; k++) object[i].Transform[k][3] = place[i][k][3] + shift[k];
-        ID3D12CommandList *const lists[] = {list};
-        queue->ExecuteCommandLists(1, lists);
-        OK(queue->Signal(fence, frame + 1));
-        OK(fence->SetEventOnCompletion(frame + 1, nullptr));  // waits here
+    // Reads the 256 answers back and compares them; `shift` is how far the objects were moved.
+    auto check = [&](const char *name, const float shift[3]) -> HRESULT {
         float *data = nullptr;
-        OK(readback->Map(0, nullptr, (void **)&data));
+        if (HRESULT r = readback->Map(0, nullptr, (void **)&data); FAILED(r)) return r;
         int right = 0, hits = 0;
         for (int i = 0; i < 256; i++) {
             float t, u, v;
@@ -208,9 +207,64 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
             hits += r[3] == 1.0f;
         }
         readback->Unmap(0, nullptr);
-        std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
-                    frame ? "after moving" : "with 2 objects", right, hits);
+        std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n", name, right, hits);
         wrong += 256 - right;
+        return S_OK;
+    };
+    for (int frame = 0; frame < 2; frame++) {
+        const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
+        for (int i = 0; i < 2; i++)
+            for (int k = 0; k < 3; k++) object[i].Transform[k][3] = place[i][k][3] + shift[k];
+        ID3D12CommandList *const lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        OK(queue->Signal(fence, frame + 1));
+        OK(fence->SetEventOnCompletion(frame + 1, nullptr));  // waits here
+        OK(check(frame ? "after moving" : "with 2 objects", shift));
+    }
+
+    // Two scenes: the second is the first, moved. It is built last, so finding the first one
+    // shows that the address is followed.
+    const float none[3] = {0, 0, 0}, moved[3] = {0.1f, -0.2f, 0.3f};
+    ID3D12Resource *moved_instances = make_buffer(
+        device, D3D12_HEAP_TYPE_UPLOAD, 2 * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), read);
+    D3D12_RAYTRACING_INSTANCE_DESC *moved_object = nullptr;
+    if (!moved_instances) return fail("could not make the buffers");
+    OK(moved_instances->Map(0, nullptr, (void **)&moved_object));
+    for (int i = 0; i < 2; i++) {
+        for (int k = 0; k < 3; k++) object[i].Transform[k][3] = place[i][k][3];
+        moved_object[i] = object[i];
+        for (int k = 0; k < 3; k++) moved_object[i].Transform[k][3] += moved[k];
+    }
+    auto second = builds[2];
+    second.Inputs.InstanceDescs = moved_instances->GetGPUVirtualAddress();
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO need = {};
+    device->GetRaytracingAccelerationStructurePrebuildInfo(&second.Inputs, &need);
+    ID3D12Resource *second_built =
+        make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, need.ResultDataMaxSizeInBytes,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *second_scratch = make_buffer(
+        device, D3D12_HEAP_TYPE_DEFAULT, need.ScratchDataSizeInBytes,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (!second_built || !second_scratch) return fail("could not make the build buffers");
+    second.DestAccelerationStructureData = second_built->GetGPUVirtualAddress();
+    second.ScratchAccelerationStructureData = second_scratch->GetGPUVirtualAddress();
+
+    for (int which = 0; which < 2; which++) {
+        OK(list->Reset(memory, pipeline));  // the GPU is idle: every run was waited for
+        if (!which) {
+            list->BuildRaytracingAccelerationStructure(&builds[2], 0, nullptr);
+            barrier(list, built[2]);
+            list->BuildRaytracingAccelerationStructure(&second, 0, nullptr);
+            barrier(list, second_built);
+        }
+        trace((which ? second : builds[2]).DestAccelerationStructureData);
+        OK(list->Close());
+        ID3D12CommandList *const lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        OK(queue->Signal(fence, which + 3));
+        OK(fence->SetEventOnCompletion(which + 3, nullptr));
+        OK(check(which ? "of the second scene" : "of the first scene", which ? moved : none));
     }
     return wrong == 0 ? 0 : fail("the traced rays are wrong");  // the process ends next
 #undef OK
