@@ -1,4 +1,7 @@
 #include "crumbs.h"
+#include "rayquery.h"
+
+#include <chrono>
 
 #include <cstdio>
 #include <cstring>
@@ -54,6 +57,10 @@ std::unordered_map<void *, Device> g_devices;
 std::unordered_map<VkShaderModule, std::string> g_shaders;
 std::unordered_map<VkPipeline, uint32_t> g_pipelines;
 std::vector<std::string> g_names{"(unknown)"};
+std::vector<uint32_t> g_traits{0};  // of the ray query shader of each pipeline, as g_names
+std::unordered_map<uint32_t, uint64_t> g_runs;  // dispatches since the last report, by pipeline
+std::vector<bool> g_named;                      // pipelines already written to the log
+LogFn g_log = nullptr;
 std::unordered_map<VkCommandBuffer, Bound> g_bound;
 std::vector<Crumb> g_ring;
 uint64_t g_number = 0;
@@ -81,6 +88,9 @@ void mark(const Device &d, VkCommandBuffer cmd, Kind kind) {
                                   : kind == SceneBuild || kind == Generated ? 0
                                                                             : b.compute;
         number = ++g_number;
+        const uint32_t ran = kind == Generated ? b.compute : pipeline;
+        if ((kind == Dispatch || kind == DispatchIndirect || kind == Generated) && g_traits[ran])
+            g_runs[ran]++;
         g_ring[number % kRing] = {number, cmd, kind == Generated ? b.compute : pipeline, kind};
     }
     d.set(cmd, reinterpret_cast<const void *>((uintptr_t)number));
@@ -202,6 +212,7 @@ void crumbs_device(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, LogFn log) {
     std::lock_guard<std::mutex> guard(g_lock);
     g_ring.resize(kRing);
     g_devices[key(device)] = d;
+    g_log = log;
     log("crumb: crash tracking is on");
 }
 
@@ -249,11 +260,54 @@ std::string crumbs_stage(const VkPipelineShaderStageCreateInfo &stage) {
     return "shader (no code)";
 }
 
-void crumbs_pipeline(VkPipeline pipeline, const std::string &what) {
+void crumbs_report() {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point last = Clock::now();
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (!g_log || Clock::now() - last < std::chrono::seconds(5)) return;
+    last = Clock::now();
+    const uint32_t blocked = kNotCompute | kSharedMemory | kGroupBarrier;
+    unsigned made = 0, movable = 0;
+    for (uint32_t t : g_traits) {
+        if (!t) continue;
+        made++;
+        movable += !(t & blocked);
+    }
+    uint64_t total = 0, can = 0, shared = 0, other = 0, hits = 0, waves = 0;
+    g_named.resize(g_names.size());
+    unsigned shown = 0;
+    for (const auto &run : g_runs) {
+        const uint32_t t = g_traits[run.first];
+        total += run.second;
+        if (t & kNotCompute) other += run.second;
+        else if (t & blocked) shared += run.second;
+        else {
+            can += run.second;
+            if (t & kDecidesHits) hits += run.second;
+            if (t & kWaveOps) waves += run.second;
+        }
+        if (g_named[run.first] || shown >= 40) continue;
+        g_named[run.first] = true;
+        shown++;
+        g_log("convert check: runs: %s:%s%s%s%s%s%s", g_names[run.first].c_str(),
+              t & blocked ? "" : " can move", t & kNotCompute ? " not compute" : "",
+              t & kSharedMemory ? " shared memory" : "", t & kGroupBarrier ? " barrier" : "",
+              t & kDecidesHits ? " decides hits" : "", t & kWaveOps ? " wave operations" : "");
+    }
+    g_log("convert check: %u ray query pipelines made, %u can move", made, movable);
+    g_log("convert check: ray query dispatches in the last 5 s: %llu; can move %llu (of those: %llu "
+          "decide hits, %llu use waves); shared memory or barrier %llu; not compute %llu",
+          (unsigned long long)total, (unsigned long long)can, (unsigned long long)hits,
+          (unsigned long long)waves, (unsigned long long)shared, (unsigned long long)other);
+    g_runs.clear();
+}
+
+void crumbs_pipeline(VkPipeline pipeline, const std::string &what, uint32_t traits) {
     if (!pipeline) return;
     std::lock_guard<std::mutex> guard(g_lock);
     g_pipelines[pipeline] = (uint32_t)g_names.size();
     g_names.push_back(what);
+    g_traits.push_back(traits);
 }
 
 PFN_vkVoidFunction crumbs_hook(VkDevice device, const char *name, PFN_vkVoidFunction below) {

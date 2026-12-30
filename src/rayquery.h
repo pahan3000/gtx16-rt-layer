@@ -16,3 +16,15 @@ struct PushScene {
 };
 bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> &out,
                       uint64_t scene = 0, const std::vector<PushScene> &pushed = {});
+
+// Could a ray query shader be moved to the driver's own ray tracing (a ray generation
+// shader)? 0: it does not use ray query. Otherwise kRayQueryUsed plus what stands out.
+enum : uint32_t {
+    kRayQueryUsed = 1,
+    kNotCompute = 2,     // cannot move: only compute shaders can
+    kSharedMemory = 4,   // cannot move: ray generation shaders have no shared memory
+    kGroupBarrier = 8,   // cannot move: nor can their threads wait for each other
+    kWaveOps = 16,       // may behave differently
+    kDecidesHits = 32,   // needs an extra any-hit or intersection shader
+};
+uint32_t ray_query_traits(const uint32_t *code, size_t bytes);

@@ -283,6 +283,7 @@ void log_speed(const DeviceData &data) {
          seconds * 1000 / frames, slowest);
     log_memory(data);
     capture_report(data.capture);
+    crumbs_report();
     start = now;
     frames = 0;
     slowest = 0;
@@ -333,6 +334,24 @@ VKAPI_ATTR VkResult VKAPI_CALL WriteResourceDescriptorsEXT(
     return result;
 }
 #endif
+
+// What the ray query shader of this stage would need to move to the driver's ray tracing.
+// Asked before the stage is changed.
+uint32_t stage_traits(const VkPipelineShaderStageCreateInfo &stage) {
+    if (stage.module) {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const auto found = g_ray_code.find(stage.module);
+        return found == g_ray_code.end()
+                   ? 0
+                   : ray_query_traits(found->second.data(), found->second.size() * 4);
+    }
+    for (auto *s = (const VkBaseInStructure *)stage.pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            auto *info = (const VkShaderModuleCreateInfo *)s;
+            return ray_query_traits(info->pCode, info->codeSize);
+        }
+    return 0;
+}
 
 // Which scene bindings does this stage fill with an address from its push data? That is how
 // vkd3d-proton passes a DirectX 12 root parameter when it uses the descriptor heap.
@@ -451,12 +470,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     const VkAllocationCallbacks *alloc, VkPipeline *out) {
     const DeviceData data = device_of(device);
     std::vector<std::string> names(count);
+    std::vector<uint32_t> traits(count);
     for (uint32_t i = 0; i < count; i++) names[i] = "compute " + crumbs_stage(infos[i].stage);
+    for (uint32_t i = 0; i < count; i++) traits[i] = stage_traits(infos[i].stage);
     InlineShaders shaders;
     if (data.fake)
         for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.scene, infos[i].stage);
     const VkResult result = data.create_compute(device, cache, count, infos, alloc, out);
-    for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i]);
+    for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i], traits[i]);
     check_pipeline(device, data, result, "compute");
     return result;
 }

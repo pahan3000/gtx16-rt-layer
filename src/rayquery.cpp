@@ -525,3 +525,26 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
     out = std::move(notes);
     return true;
 }
+
+uint32_t ray_query_traits(const uint32_t *code, size_t bytes) {
+    const size_t words = bytes / 4;
+    if (!code || words < 5 || code[0] != 0x07230203u) return 0;
+    uint32_t traits = 0;
+    bool used = false;
+    for (size_t i = 5; i < words;) {
+        const uint32_t count = code[i] >> 16, op = code[i] & 0xffff;
+        if (!count || i + count > words) return 0;
+        const uint32_t *w = code + i;
+        if (op == OpCapability && count == 2) {
+            used |= w[1] == CapRayQuery;
+            if (w[1] >= 61 && w[1] <= 68) traits |= kWaveOps;  // GroupNonUniform...
+            if (w[1] == 4423 /* SubgroupBallotKHR */) traits |= kWaveOps;
+        }
+        if (op == 15 /* OpEntryPoint */ && count > 2 && w[1] != 5 /* GLCompute */) traits |= kNotCompute;
+        if (op == OpVariable && count >= 4 && w[3] == 4 /* Workgroup */) traits |= kSharedMemory;
+        if (op == 224 /* OpControlBarrier */) traits |= kGroupBarrier;
+        if (op == OpConfirm || op == OpGenerate) traits |= kDecidesHits;
+        i += count;
+    }
+    return used ? traits | kRayQueryUsed : 0;
+}
