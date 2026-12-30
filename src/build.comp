@@ -20,8 +20,8 @@ layout(push_constant) uniform Push {
 } push;
 
 const uint kObjects = 128u, kPlaced = kObjects + 16384u * 16u, kStore = kPlaced + 65536u * 16u;
-const uint kSortAt = kStore + 2097152u * 48u;  // (key, triangle) for every triangle of the scene
-const uint kMaxScene = 2097152u, kLeaf = 4u;  // as in capture.cpp
+const uint kSortAt = kStore + 1572864u * 48u;  // (key, triangle) for every triangle of the scene
+const uint kMaxScene = 1572864u, kLeaf = 4u;  // as in capture.cpp
 
 uvec2 at(uvec2 address, uint bytes) {
     uint carry;

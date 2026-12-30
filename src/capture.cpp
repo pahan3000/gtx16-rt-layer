@@ -22,7 +22,7 @@
 
 namespace {
 
-const uint32_t kMaxTriangles = 1 << 21;  // as in build.comp and sort.comp
+const uint32_t kMaxTriangles = 3 << 19;  // 1.5 million  // as in build.comp and sort.comp
 // Header, at most one node per triangle (2 vec4 each), 4 vec4 per triangle (see trace.comp).
 // After the room for the triangles: two 3x4 matrices for each placed object.
 const uint32_t kMaxMatrices = 65536;
@@ -260,7 +260,7 @@ void sort_pass(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t mode, 
 void sort_triangles(Capture &c, VkCommandBuffer cmd, BuildPush push) {
     c.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.sorter);
     sort_pass(c, cmd, push, 0, 0);
-    for (uint32_t height = 512; height <= kMaxTriangles; height *= 2) {
+    for (uint32_t height = 512; height / 2 < kMaxTriangles; height *= 2) {
         sort_pass(c, cmd, push, 1, height);
         for (uint32_t h = height / 2; h > 256; h /= 2) sort_pass(c, cmd, push, 2, h);
         sort_pass(c, cmd, push, 3, 0);

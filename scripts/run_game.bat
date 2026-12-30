@@ -47,6 +47,17 @@ if ($eac) {
     if ((Read-Host 'Type YES to go on') -ne 'YES') { Stop-Run 'not confirmed' }
 }
 
+# Force closes the game and everything else started from its folder, so the logs are free to zip.
+function Stop-Game {
+    $name = [IO.Path]::GetFileNameWithoutExtension($game)
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessName -eq $name -or ($_.Path -and $_.Path.StartsWith("$top\", [StringComparison]::OrdinalIgnoreCase)) })
+    if (-not $running) { return }
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $running | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
+    Write-Host 'The game was closed.'
+}
+
 # Undo our files in the game folder. Also repairs a run that was closed too early.
 function Restore-Game {
     foreach ($n in $dlls) {
@@ -107,7 +118,7 @@ try {
     $start.Arguments = $options
     $start.UseShellExecute = $false
     [Diagnostics.Process]::Start($start) | Out-Null
-    $wait = 'The game is starting. CLOSE THE GAME FIRST, then press Enter here'
+    $wait = 'The game is starting. Press Enter here to FORCE CLOSE it and collect the logs (unsaved progress is lost)'
     if (-not $eac) { Read-Host $wait | Out-Null }
     else {
         # Watch while waiting: some games restart themselves with anti-cheat.
@@ -122,6 +133,7 @@ try {
             Start-Sleep -Milliseconds 200
         }
     }
+    Stop-Game
 } catch {
     Write-Host "PROBLEM: $_"
     Write-Host 'If it is about rights: right-click run_game.bat and choose "Run as administrator".'
