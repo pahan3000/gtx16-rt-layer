@@ -21,23 +21,14 @@ set "ADMIN="
 net session >nul 2>&1 && set "ADMIN=1"
 if defined ADMIN reg add "%KEY%" /v "%~dp0gtx16_layer.json" /t REG_DWORD /d 0 /f >nul
 dx12\gtx16_dx12test.exe > logs\gtx16_dx12test.txt 2>&1
-rem Once more, with the search tree built on the graphics card.
-set "GTX16_GPU_BUILD=1"
-set "GTX16_LOG=%~dp0logs\gtx16_dx12_layer_gpu.log"
-del logs\gtx16_dx12_layer_gpu.log 2>nul
-dx12\gtx16_dx12test.exe > logs\gtx16_dx12test_gpu.txt 2>&1
 rem And once more, without the driver's own build.
 set "GTX16_SKIP_DRIVER=1"
 set "GTX16_LOG=%~dp0logs\gtx16_dx12_layer_skip.log"
 del logs\gtx16_dx12_layer_skip.log 2>nul
 dx12\gtx16_dx12test.exe > logs\gtx16_dx12test_skip.txt 2>&1
 set "GTX16_SKIP_DRIVER="
-set "GTX16_GPU_BUILD="
 if defined ADMIN reg delete "%KEY%" /v "%~dp0gtx16_layer.json" /f >nul
 type logs\gtx16_dx12test.txt
-echo.
-echo Built on the graphics card:
-type logs\gtx16_dx12test_gpu.txt
 echo.
 echo Without the driver's own build:
 type logs\gtx16_dx12test_skip.txt

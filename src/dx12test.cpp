@@ -62,7 +62,6 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
     OK(device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline)));
     std::printf("Ray query shader accepted: yes\n");
 
-    const bool together = GetEnvironmentVariableW(L"GTX16_GPU_BUILD", nullptr, 0) != 0;
     const UINT triangles = sizeof(kScene) / sizeof(kScene[0]),
                half = triangles / 2;
     const auto read = D3D12_RESOURCE_STATE_GENERIC_READ;
@@ -170,14 +169,6 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         list->BuildRaytracingAccelerationStructure(&builds[i], 0, nullptr);
         barrier(list, built[i]);
     }
-    ID3D12GraphicsCommandList4 *builder = nullptr;
-    if (!together) {  // the rays are traced in a second list, sent after the builds
-        OK(list->Close());
-        builder = list;
-        OK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&memory)));
-        OK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, memory, nullptr,
-                                     IID_PPV_ARGS(&list)));
-    }
     list->SetComputeRootSignature(root);
     list->SetPipelineState(pipeline);
     list->SetComputeRootShaderResourceView(0, builds[2].DestAccelerationStructureData);
@@ -199,8 +190,7 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
         for (int i = 0; i < 2; i++)
             for (int k = 0; k < 3; k++) object[i].Transform[k][3] = place[i][k][3] + shift[k];
-        ID3D12CommandList *const first[] = {builder}, *const lists[] = {list};
-        if (!together) queue->ExecuteCommandLists(1, first);
+        ID3D12CommandList *const lists[] = {list};
         queue->ExecuteCommandLists(1, lists);
         OK(queue->Signal(fence, frame + 1));
         OK(fence->SetEventOnCompletion(frame + 1, nullptr));  // waits here
@@ -219,7 +209,7 @@ static int run_rays(ID3D12Device5 *device, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE se
         }
         readback->Unmap(0, nullptr);
         std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
-                    frame ? "after moving" : together ? "with 2 objects, built on the GPU" : "with 2 objects", right, hits);
+                    frame ? "after moving" : "with 2 objects", right, hits);
         wrong += 256 - right;
     }
     return wrong == 0 ? 0 : fail("the traced rays are wrong");  // the process ends next

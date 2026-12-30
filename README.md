@@ -16,11 +16,10 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 2. Check that a DirectX 12 test program loads vkd3d-proton and the layer.
 3. Report ray query and always answer "no hit".
 4. **(now)** Real BVH and traversal. The program's own triangles are traced, with many placed and moving
-   objects. Triangles in graphics card memory are copied out; rays see them from the next submission on.
-   Both a Vulkan and a DirectX 12 test trace rays and check the answers.
-   Experiment: `GTX16_GPU_BUILD=1` builds the tree on the graphics card, so rays see it at once. It handles
-   up to 65536 placed objects and about a million triangles. The test `.bat` files run it too.
-   `GTX16_SKIP_DRIVER=1` with it also skips the driver's own build. Only for programs that trace with ray
+   objects. The search
+   tree is built on the graphics card only (there is no processor version). Both a Vulkan and a DirectX 12 test trace rays and check the answers.
+   It handles up to 65536 placed objects and about a million triangles.
+   `GTX16_SKIP_DRIVER=1` also skips the driver's own build. Only for programs that trace with ray
    queries alone: with ray tracing pipelines it can crash.
 5. Use it with a real program.
 6. Less memory, more speed.

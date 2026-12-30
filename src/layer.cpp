@@ -538,9 +538,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
         scene = data.scene;
     }
     // E-Day diagnostics: report the SPIR-V header and capabilities for every
-    // early module. This distinguishes "no ray-query capability" from a
+    // early module, and for every ray query module. This distinguishes "no ray-query capability" from a
     // detector/parser problem without changing the shader sent to the driver.
-    if (number <= 120) {
+    if (ray || number <= 120) {
         const uint32_t *words = info->pCode;
         const size_t word_count = info->codeSize / sizeof(uint32_t);
         if (words && word_count >= 5 && words[0] == 0x07230203u) {

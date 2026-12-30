@@ -5,7 +5,6 @@
 #include "bench_shader.h"
 #include "leaves_shader.h"
 
-#include <chrono>
 
 static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
                      VkPipelineLayout layout, VkDescriptorSetLayout set_layout, uint32_t family,
@@ -28,8 +27,6 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     D(vkGetAccelerationStructureBuildSizesKHR); D(vkCmdBuildAccelerationStructuresKHR);
     D(vkGetAccelerationStructureDeviceAddressKHR);
 #define OK(call) if ((call) != VK_SUCCESS) return fail("speed test: " #call)
-    const char *env = std::getenv("GTX16_GPU_BUILD");
-    const bool on_gpu = env && *env == '1';
     const uint32_t kObjects = 6, kEach = kWide * kHigh * 2;
     const uint32_t kRays = 512 * 512;
     const uint32_t kPlaced = kObjects * (layers ? layers : 1);
@@ -236,10 +233,8 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd[0];
-        const auto start = std::chrono::steady_clock::now();
-        OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));  // the CPU build happens in here
+        OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
-        const std::chrono::duration<double, std::milli> whole = std::chrono::steady_clock::now() - start;
         submit.pCommandBuffers = &cmd[1];
         OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
@@ -247,7 +242,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
         OK(vkGetQueryPoolResults(device, times, 0, 4, sizeof(at), at, 8,
                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         const double ms = props.limits.timestampPeriod / 1e6;
-        const double build = on_gpu ? double(at[1] - at[0]) * ms : whole.count();
+        const double build = double(at[1] - at[0]) * ms;
         const double rays = double(at[3] - at[2]) * ms;
         if (build < best_build) best_build = build;
         if (rays < best_rays) best_rays = rays;
@@ -255,11 +250,11 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
         for (uint32_t i = 0; i < kRays; i++) hits += result[i] > (layers ? 0.85f + 0.25f * (layers - 1) : 0.0f);
     }
     if (layers)
-        std::printf("See-through speed test, %u layers (%u triangles, %u rays), build on the %s:\n",
-                    layers, kPlaced * kEach, kRays, on_gpu ? "graphics card" : "processor");
+        std::printf("See-through speed test, %u layers (%u triangles, %u rays), build on the graphics card:\n",
+                    layers, kPlaced * kEach, kRays);
     else
-        std::printf("Speed test (%u triangles, %u rays), build on the %s:\n", kObjects * kEach,
-                    kRays, on_gpu ? "graphics card" : "processor");
+        std::printf("Speed test (%u triangles, %u rays), build on the graphics card:\n", kObjects * kEach,
+                    kRays);
     std::printf("  build: %.2f ms\n  rays:  %.2f ms (%.1f million rays per second)\n", best_build,
                 best_rays, kRays / best_rays / 1000.0);
     std::printf("  rays that hit: %u of %u\n", hits, kRays);
