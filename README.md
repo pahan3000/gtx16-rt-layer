@@ -33,19 +33,6 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 - Gears of War: E-Day doesnt boot into gameplay yet
 - Software ray tracing will probably be slow.
 
-## Try a game (experimental)
-
-Expect crashes, a black screen or wrong lighting. Only offline DirectX 12 games
-**without anti-cheat** that use ray query (DXR 1.1). The one exception is an
-Easy Anti-Cheat game whose maker officially allows offline play without it: the script asks you to
-confirm, and closes the game if Easy Anti-Cheat starts. It does not turn anti-cheat off.
-BattlEye games are never started.
-
-1. In the `out` folder, double-click **run_game.bat** and pick the game `.exe`.
-   For Unreal games pick the one in `Binaries\Win64`, not the small one on top.
-2. Close the game, then press Enter in the black window.
-3. Send back `logs.zip`.
-
 While the game runs, `d3d12.dll`, `d3d12core.dll` (vkd3d-proton) and `dxgi.dll` (DXVK) are put next to its `.exe`.
 They are removed afterwards. If the window was closed early, run it again.
 
