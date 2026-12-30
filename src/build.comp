@@ -53,7 +53,16 @@ uint nodes_of(uint n) {
     return total;
 }
 
+// Where placed object i is described. The program's list holds either the records
+// themselves or, if push.stride is 1 in the scene steps, their addresses.
+uvec2 instance_at(uint i) {
+    if (push.stride == 0u) return at(push.instances, i * 64u);
+    Words list = Words(at(push.instances, i * 8u));
+    return uvec2(list.w[0], list.w[1]);
+}
+
 // Keeps the triangles of one object, as they are when the program builds it.
+// In this step push.instances is the geometry's own matrix, or 0 if it has none.
 void keep_triangle(uint me) {
     Vectors store = Vectors(at(push.work, kStore));
     for (uint k = 0u; k < 3u; k++) {
@@ -61,14 +70,23 @@ void keep_triangle(uint me) {
         // w keeps the triangle's number and, in the second, its geometry
         // times 2, plus 1 if opaque (in push.objects for this step).
         float own = k == 0u ? float(me) : float(push.objects);
-        store.v[(push.to + me) * 3u + k] =
-            vec4(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]), uintBitsToFloat(v.w[2]), own);
+        vec3 corner = vec3(uintBitsToFloat(v.w[0]), uintBitsToFloat(v.w[1]), uintBitsToFloat(v.w[2]));
+        if (push.instances != uvec2(0u)) {
+            Words m = Words(push.instances);  // 3 rows of 4
+            vec3 moved;
+            for (uint row = 0u; row < 3u; row++)
+                moved[row] = dot(vec4(uintBitsToFloat(m.w[row * 4u]), uintBitsToFloat(m.w[row * 4u + 1u]),
+                                      uintBitsToFloat(m.w[row * 4u + 2u]),
+                                      uintBitsToFloat(m.w[row * 4u + 3u])), vec4(corner, 1.0));
+            corner = moved;
+        }
+        store.v[(push.to + me) * 3u + k] = vec4(corner, own);
     }
 }
 
 // The rows of a placed object's matrix, and the matrix back. Where they go: as in trace.comp.
 void write_matrices(uint me) {
-    Words m = Words(at(push.instances, me * 64u));
+    Words m = Words(instance_at(me));
     vec4 row[3];
     for (uint r = 0u; r < 3u; r++)
         for (uint k = 0u; k < 4u; k++) row[r][k] = uintBitsToFloat(m.w[r * 4u + k]);
@@ -95,7 +113,7 @@ float facing_of(Words m) {
 
 // Finds which object each placed object is. The list of objects is sorted by address.
 void find_object(uint me) {
-    Words instance = Words(at(push.instances, me * 64u));
+    Words instance = Words(instance_at(me));
     uvec2 wanted = uvec2(instance.w[14], instance.w[15]);
     Records objects = Records(at(push.work, kObjects));  // address, first triangle, count
     uvec4 found = uvec4(0u);
@@ -147,7 +165,7 @@ void placed_corners(uint me, out vec3 moved[3], out uint low, out vec2 own) {
         else high = middle;
     }
     uvec4 p = placed.v[low];
-    Words m = Words(at(push.instances, low * 64u));  // 3 rows of 4
+    Words m = Words(instance_at(low));  // 3 rows of 4
     Vectors store = Vectors(at(push.work, kStore));
     for (uint k = 0u; k < 3u; k++) {
         vec4 v = store.v[(p.x + me - p.z) * 3u + k];
@@ -229,7 +247,7 @@ void place_triangle(uint me) {
     placed_corners(Pairs(at(push.work, kSortAt)).p[me].y, c, object, own);
     Vectors scene = Vectors(push.scene);
     uint corners = 1u + sizes.v[1].w * 2u;
-    Words m = Words(at(push.instances, object * 64u));
+    Words m = Words(instance_at(object));
     uint geometry = uint(own.y), flags = m.w[13] >> 24;
     bool opaque = (flags & 4u) != 0u || ((flags & 8u) == 0u && (geometry & 1u) != 0u);
     float how = float((opaque ? 1u : 0u) + (flags & 1u) * 2u + 4u * (m.w[12] >> 24));

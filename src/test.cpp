@@ -66,10 +66,11 @@ static void *make_input(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
     return data;
 }
 
-// Runs the 256 rays on the GPU and compares every answer.
+// Runs the 256 rays on the GPU and compares every answer. With `other`, the same scene is
+// given in the rarer ways: geometries with their own matrix, and a list of addresses.
 static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, VkPipeline pipeline,
                     VkPipelineLayout layout, VkDescriptorSetLayout set_layout, uint32_t family,
-                    PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+                    PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa, bool other) {
     auto memory_props = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
         instance, "vkGetPhysicalDeviceMemoryProperties");
 #define D(name) auto name = (PFN_##name)gdpa(device, #name)
@@ -144,7 +145,8 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
     D(vkGetAccelerationStructureBuildSizesKHR); D(vkCmdBuildAccelerationStructuresKHR);
     D(vkGetAccelerationStructureDeviceAddressKHR); D(vkUnmapMemory);
     const uint32_t triangles = sizeof(kScene) / sizeof(kScene[0]),
-                   half = triangles / 2;
+                   half = triangles / 2,
+                   cut = 40;  // triangles in the first geometry of object 2
     std::vector<VkBuffer> buffers;
     std::vector<VkDeviceMemory> memories;
     auto input = [&](VkDeviceSize bytes, VkBufferUsageFlags usage, VkDeviceAddress *at) {
@@ -175,15 +177,45 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         vertex[slot * 3 + 1] = first ? p[1] : 0.5f - x;
         vertex[slot * 3 + 2] = p[2];
         index[i] = slot - base;
+        // Stored so that the geometry's own matrix (below) brings it back.
+        float *v = vertex + slot * 3;
+        if (other && first) {  // mirrored and moved
+            v[0] -= 0.5f;
+            v[1] = 0.25f - v[1];
+            v[2] += 0.5f;
+        } else if (other && i / 3 >= half + cut) {  // twice as large and moved
+            v[0] = (v[0] - 1.0f) / 2.0f;
+            v[1] = (v[1] + 1.0f) / 2.0f;
+            v[2] /= 2.0f;
+        }
     }
+    const VkTransformMatrixKHR own_matrix[2] = {
+        {{{1, 0, 0, 0.5f}, {0, -1, 0, 0.25f}, {0, 0, 1, -0.5f}}},
+        {{{2, 0, 0, 1}, {0, 2, 0, -1}, {0, 0, 2, 0}}}};
+    VkDeviceAddress matrix_at = 0, pointer_at = 0;
+    if (other) {
+        void *matrices = input(sizeof(own_matrix), source, &matrix_at);
+        uint64_t *pointers = (uint64_t *)input(16 + kListed * 8, source, &pointer_at);
+        if (!matrices || !pointers) return fail("BVH test: could not make the input buffers");
+        std::memcpy(matrices, own_matrix, sizeof(own_matrix));
+        // The records lie backwards, so following the addresses matters.
+        for (uint32_t i = 0; i < kListed; i++)
+            pointers[2 + i] = instance_at + (kListed - 1 - i) * sizeof(*object_list);
+    }
+    auto record = [&](uint32_t i) -> VkAccelerationStructureInstanceKHR & {
+        return object_list[other ? kListed - 1 - i : i];
+    };
     vkUnmapMemory(device, memories[1]);  // the layer must cope with unmapped memory too
 
     VkAccelerationStructureKHR objects[3];  // two objects, then the scene
     VkAccelerationStructureGeometryKHR geometry[4];  // object 2 has two
-    const uint32_t cut = 40;  // triangles in the first geometry of object 2
     VkAccelerationStructureBuildGeometryInfoKHR builds[3];
     VkAccelerationStructureBuildRangeInfoKHR range[4] = {
         {half, 0, 0, 0}, {cut, 0, 0, 0}, {triangles - half - cut, cut * 12, 0, 0}, {kListed, 0, 0, 0}};
+    if (other) {
+        range[2].transformOffset = sizeof(own_matrix[0]);
+        range[3].primitiveOffset = 16;
+    }
     const int object_of[4] = {0, 1, 1, 2};
     for (int g = 0; g < 4; g++) {
         const int i = object_of[g];
@@ -198,11 +230,13 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
             mesh.maxVertex = (i ? triangles - half : half) * 3 - 1;
             mesh.indexType = VK_INDEX_TYPE_UINT32;
             mesh.indexData.deviceAddress = index_at + i * half * 12;
+            if (other && g != 1) mesh.transformData.deviceAddress = matrix_at;  // not geometry 1
         } else {
             geometry[g].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
             auto &list = geometry[g].geometry.instances;
             list.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-            list.data.deviceAddress = instance_at;
+            list.data.deviceAddress = other ? pointer_at : instance_at;
+            list.arrayOfPointers = other;
         }
     }
     geometry[2].flags = VK_GEOMETRY_OPAQUE_BIT_KHR;  // the second part of object 2 is solid
@@ -242,12 +276,12 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         VkAccelerationStructureDeviceAddressInfoKHR where{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
         where.accelerationStructure = objects[i];
-        object_list[i] = {};
-        object_list[i].transform = place[i];
-        object_list[i].mask = 0xff;
-        object_list[i].instanceCustomIndex = 100 + i * 7;  // numbers the rays must report
-        object_list[i].instanceShaderBindingTableRecordOffset = 5 + i;
-        object_list[i].accelerationStructureReference =
+        record(i) = {};
+        record(i).transform = place[i];
+        record(i).mask = 0xff;
+        record(i).instanceCustomIndex = 100 + i * 7;  // numbers the rays must report
+        record(i).instanceShaderBindingTableRecordOffset = 5 + i;
+        record(i).accelerationStructureReference =
             vkGetAccelerationStructureDeviceAddressKHR(device, &where);
     }
     VkMemoryBarrier built{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -286,7 +320,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
         const float shift[3] = {0.1f * frame, -0.2f * frame, 0.3f * frame};
         for (int i = 0; i < 2; i++)
             for (int k = 0; k < 3; k++)
-                object_list[i].transform.matrix[k][3] = place[i].matrix[k][3] + shift[k];
+                record(i).transform.matrix[k][3] = place[i].matrix[k][3] + shift[k];
         OK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         OK(vkQueueWaitIdle(queue));
         int right = 0, hits = 0, named = 0, sided = 0, placed = 0, through = 0, culled = 0;
@@ -318,7 +352,7 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
             bool same = true;
             for (int r = 0; r < 3; r++)
                 for (int k = 0; k < 4; k++) {
-                    const float own = hit ? object_list[which >= (int)half].transform.matrix[r][k] : 0;
+                    const float own = hit ? record(which >= (int)half).transform.matrix[r][k] : 0;
                     same &= std::fabs(to_world[r * 4 + k] - own) < 0.001f;
                     float round = k == 3 ? back[r * 4 + 3] : 0;
                     for (int j = 0; j < 3; j++) round += back[r * 4 + j] * to_world[j * 4 + k];
@@ -363,8 +397,9 @@ static int run_rays(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, 
                      std::fabs(r[1] - u) < 0.001f && std::fabs(r[2] - v) < 0.001f;
             hits += r[3] == 1.0f;
         }
-        std::printf("BVH test %s: %d of 256 rays correct (%d hit)\n",
-                    frame ? "after moving" : "with 2 objects", right, hits);
+        std::printf("BVH test %s%s: %d of 256 rays correct (%d hit)\n",
+                    frame ? "after moving" : "with 2 objects",
+                    other ? ", own matrices and address list" : "", right, hits);
         std::printf("  names the right triangle and object: %d of 256\n", named);
         std::printf("  right side of the triangle: %d of 256, object's position and rotation: %d of 256\n",
                     sided, placed);
@@ -543,8 +578,10 @@ int main() {
             return fail("the driver rejected the ray query shader");
         std::printf("Ray query shader accepted: yes\n");
         if (vkGetDeviceProcAddr(device, "vkGtx16Triangle") &&
-            run_rays(instance, gpu, device, pipeline, layout, set, qci.queueFamilyIndex, gipa,
-                     vkGetDeviceProcAddr))
+            (run_rays(instance, gpu, device, pipeline, layout, set, qci.queueFamilyIndex, gipa,
+                      vkGetDeviceProcAddr, false) ||
+             run_rays(instance, gpu, device, pipeline, layout, set, qci.queueFamilyIndex, gipa,
+                      vkGetDeviceProcAddr, true)))
             return 1;
         const char *bench = std::getenv("GTX16_BENCH");
         const char *unsorted = std::getenv("GTX16_NO_SORT");

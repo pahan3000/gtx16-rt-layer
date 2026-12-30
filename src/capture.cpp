@@ -266,7 +266,6 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
         if (d.indexType != VK_INDEX_TYPE_NONE_KHR && d.indexType != VK_INDEX_TYPE_UINT16 &&
             d.indexType != VK_INDEX_TYPE_UINT32)
             why = "this index type is not supported yet";
-        if (d.transformData.deviceAddress) why = "geometry transforms are not supported yet";
         if (g.range.primitiveCount > kMaxKept - total) why = "too many triangles";
         if (why) {
             c.log("GPU scene: object not kept: %s", why);
@@ -299,6 +298,9 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
         push.count = g.range.primitiveCount;
         push.stride = (uint32_t)d.vertexStride;
         push.first = g.range.firstVertex;
+        push.instances = d.transformData.deviceAddress  // in this step: the geometry's matrix
+                             ? d.transformData.deviceAddress + g.range.transformOffset
+                             : 0;
         push.index_bytes = 0;
         if (d.indexType == VK_INDEX_TYPE_NONE_KHR) {
             push.vertices += g.range.primitiveOffset;
@@ -315,9 +317,8 @@ void gpu_object(Capture &c, VkCommandBuffer cmd, const Build &build) {
 
 // Records the GPU work that places the objects and builds the tree over all their triangles.
 void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
-    if (build.pointers || build.count > kMaxPlaced) {
-        if (build.pointers) c.log("GPU scene not built: this kind of list is not supported yet");
-        else c.log("GPU scene not built: too many placed objects (%u)", build.count);
+    if (build.count > kMaxPlaced) {
+        c.log("GPU scene not built: too many placed objects (%u)", build.count);
         return;
     }
     struct Object {
@@ -346,6 +347,7 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     push.scene = c.address;
     push.work = c.work;
     push.instances = build.instances;
+    push.stride = build.pointers;  // in these steps: the list holds addresses
     push.count = build.count;
     push.objects = (uint32_t)objects.size();
     Times *timed = time_start(c, cmd, kPlace);
