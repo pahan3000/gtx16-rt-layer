@@ -20,7 +20,13 @@ set "KEY=HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers"
 set "ADMIN="
 net session >nul 2>&1 && set "ADMIN=1"
 if defined ADMIN reg add "%KEY%" /v "%~dp0gtx16_layer.json" /t REG_DWORD /d 0 /f >nul
+rem Also save the shaders vkd3d-proton makes, to see how they name the scene.
+if exist logs\shaders rmdir /s /q logs\shaders
+mkdir logs\shaders
+set "VKD3D_SHADER_CACHE_PATH=0"
+set "VKD3D_SHADER_DUMP_PATH=%~dp0logs\shaders"
 dx12\gtx16_dx12test.exe > logs\gtx16_dx12test.txt 2>&1
+set "VKD3D_SHADER_DUMP_PATH="
 rem And once more, without the driver's own build.
 set "GTX16_SKIP_DRIVER=1"
 set "GTX16_LOG=%~dp0logs\gtx16_dx12_layer_skip.log"
