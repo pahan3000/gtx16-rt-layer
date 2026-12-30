@@ -72,7 +72,9 @@ $options = Read-Host 'Extra start options, for example -dx12 (or just press Ente
 $env:VK_ADD_LAYER_PATH = $here
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
 $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
-$env:GTX16_TRIANGLE = '1'
+# Crash test: with no hits the program's scene is not traced at all.
+$miss = (Read-Host 'Press Enter to play, or type MISS to test with every ray missing') -eq 'MISS'
+$env:GTX16_TRIANGLE = if ($miss) { '0' } else { '1' }
 $env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # DXVK shows NVIDIA cards as AMD by default, and games then pick shaders this card cannot run.
 # Not done for Easy Anti-Cheat games.
@@ -80,10 +82,6 @@ if (-not $eac) { $env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False' }
 $env:VKD3D_DEBUG = 'info'
 $env:DXVK_LOG_PATH = $logs
 $env:VKD3D_LOG_FILE = Join-Path $logs 'vkd3d.log'
-# Keep the game's shaders in logs.zip, to see why one fails. Shaders read from the cache are not saved.
-$env:VKD3D_SHADER_DUMP_PATH = Join-Path $logs 'shaders'
-$env:VKD3D_SHADER_CACHE_PATH = '0'
-New-Item -ItemType Directory -Force $env:VKD3D_SHADER_DUMP_PATH | Out-Null
 
 # With admin rights Vulkan ignores VK_ADD_LAYER_PATH, so list the layer in the registry for now.
 $key = 'HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers'
@@ -136,7 +134,7 @@ if (Test-Path -LiteralPath $log) {
 } else {
     Write-Host 'The layer was NOT loaded.'
 }
-"game: $(Split-Path -Leaf $game)`r`noptions: $options" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
+"game: $(Split-Path -Leaf $game)`r`noptions: $options`r`nrays miss: $miss" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
 Compress-Archive -Path (Join-Path $logs '*') -DestinationPath $zip -Force
 Write-Host "Logs are in: $zip"
 exit 0
