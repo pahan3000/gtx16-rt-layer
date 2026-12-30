@@ -65,7 +65,7 @@ def make(source, stage, header, prefix):
         out = "static const uint32_t %s[] = {\n" % label
         for w, mask in rows:
             out += "    0x%x, %s,\n" % (mask, ", ".join("0x%x" % x for x in w))
-        return out + "};\n"
+        return out + ("" if rows else "    0,  // empty: Windows does not allow an array of size 0\n") + "};\n"
 
     with open(os.path.join(root, header), "w", newline="\n") as f:
         f.write("// Made from " + source + " by scripts/make_trace.py. Do not edit.\n"

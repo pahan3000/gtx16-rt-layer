@@ -191,7 +191,7 @@ bool remove_ray_query(const uint32_t *code, size_t bytes, std::vector<uint32_t> 
         if (ext_id) moved[lib.ext] = ext_id;
         if (query_id) moved[lib.query_type] = query_id;  // the program's query is our struct
         auto copy_lib = [&](const uint32_t *table, size_t size, bool globals) {
-            for (size_t i = 0; i < size;) {
+            for (size_t i = 0; i + 1 < size;) {
                 const uint32_t mask = table[i++], count = table[i] >> 16, op = table[i] & 0xffff;
                 Words w(table + i, table + i + count);
                 i += count;

@@ -13,6 +13,7 @@ static const uint32_t kRtQueryType = 15;
 static const uint32_t kRtParams[8] = {16, 17, 17, 19, 20, 19, 20, 22};
 
 static const uint32_t kRtNotes[] = {
+    0,  // empty: Windows does not allow an array of size 0
 };
 
 static const uint32_t kRtGlobals[] = {
