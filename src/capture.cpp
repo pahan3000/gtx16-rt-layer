@@ -531,7 +531,8 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     step(c, cmd, push, 7, 0, 0);         // a sort key for every triangle
     time_end(c, cmd, timed);
     const char *unsorted = std::getenv("GTX16_NO_SORT");  // to measure what sorting gives
-    if (!unsorted || *unsorted != '1') {
+    const bool sorted = !unsorted || *unsorted != '1';
+    if (sorted) {
         timed = time_start(c, cmd, kSort);
         sort_triangles(c, cmd, push);
         time_end(c, cmd, timed);
@@ -540,9 +541,10 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     step(c, cmd, push, 3, 0, 0);         // place the triangles, in sorted order
     time_end(c, cmd, timed);
     timed = time_start(c, cmd, kBoxes);
+    push.objects = sorted;               // in these steps: whether the keys are in order
     step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
-    // kMaxTriangles halve 19 times down to a leaf of 4.
-    for (int level = 0; level < 19; level++) step(c, cmd, push, 5, 0, 16);
+    // A level for every bit of a key (30) and of a leaf number (19).
+    for (int level = 0; level < 49; level++) step(c, cmd, push, 5, 0, 16);
     time_end(c, cmd, timed);
     // Tell the shaders where the scene of this acceleration structure is.
     VkAccelerationStructureDeviceAddressInfoKHR where{

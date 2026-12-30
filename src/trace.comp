@@ -40,7 +40,7 @@ struct Query {
     uvec4 info;   // ray flags, cull mask, not used, 1: search is over
     uvec4 walk;   // nodes left on the stack, next triangle of the leaf, end of the leaf
     uvec4 from;    // xy: address of the scene buffer to search
-    uint stack[32];
+    uint stack[48];  // as deep as the tree can get
     Hit committed;
     Hit candidate;
 };
@@ -152,7 +152,7 @@ bool gtx16_proceed(inout Query q) {
     // Avoid dividing by zero for rays that run along an axis.
     vec3 inv = 1.0 / mix(dir, vec3(1e-20), lessThan(abs(dir), vec3(1e-20)));
     uint top = q.walk.x, next = q.walk.y, end = q.walk.z;
-    uint stack[32];  // a copy, which is much faster than the query's own
+    uint stack[48];  // a copy, which is much faster than the query's own
     for (uint k = 0u; k < top; k++) stack[k] = q.stack[k];
     vec3 best = vec3(0.0);  // distance, u, v of the closest solid triangle found now
     uint hit = 0u;
@@ -208,18 +208,18 @@ bool gtx16_proceed(inout Query q) {
         float leave = min(min(far.x, far.y), min(far.z, limit));
         if (enter > leave) continue;  // the ray misses this box
         uint first = uint(lo.w);
-        uint count = uint(hi.w);
-        if (count == 0u) {  // not a leaf: look at both children
-            // Children always come after their parent. No room on the stack: leave them out.
-            if (first <= n || first >= nodes || n + 1u >= nodes || top > 30u) continue;
+        if (hi.w < 0.0) {  // not a leaf: look at both children
+            // No room on the stack: leave them out.
+            uint a = first, b = uint(-hi.w);
+            if (a >= nodes || b >= nodes || top > 46u) continue;
             // The nearer child goes on top, so it is searched first. A hit in it
             // often means the farther one does not need to be searched at all.
-            uint a = n + 1u, b = first;
             float ta = gtx16_enter(where, a, origin, inv, tmin, limit);
             float tb = gtx16_enter(where, b, origin, inv, tmin, limit);
             if (tb < ta) {
-                a = first;
-                b = n + 1u;
+                uint other = a;
+                a = b;
+                b = other;
                 float swap = ta;
                 ta = tb;
                 tb = swap;
@@ -228,6 +228,7 @@ bool gtx16_proceed(inout Query q) {
             if (ta < 1e31) stack[top++] = a;
             continue;
         }
+        uint count = uint(hi.w);
         if (count > kLeaf || first > kMaxNodes - count) continue;
         next = first;
         end = first + count;

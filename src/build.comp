@@ -37,22 +37,6 @@ uint index_of(uint i) {
     return push.first + ((a.x & 2u) != 0u ? word >> 16 : word & 0xffffu);
 }
 
-// How many nodes a tree over n triangles has. Each level holds only sizes s and s + 1.
-uint nodes_of(uint n) {
-    if (n == 0u) return 0u;
-    uint s = n, a = 1u, b = 0u, total = 1u;
-    while (true) {
-        uint sa = s > kLeaf ? a : 0u, sb = s + 1u > kLeaf ? b : 0u;  // those that split
-        if (sa + sb == 0u) return total;
-        total += 2u * (sa + sb);
-        bool even = (s & 1u) == 0u;
-        a = even ? 2u * sa + sb : sa;
-        b = even ? sb : sa + 2u * sb;
-        s /= 2u;
-    }
-    return total;
-}
-
 // Where placed object i is described. The program's list holds either the records
 // themselves or, if push.stride is 1 in the scene steps, their addresses.
 uvec2 instance_at(uint i) {
@@ -143,7 +127,7 @@ void count_all() {
         total += p.y;
         placed.v[i] = p;
     }
-    uint nodes = nodes_of(total);
+    uint nodes = total == 0u ? 0u : 2u * ((total + kLeaf - 1u) / kLeaf) - 1u;
     Records sizes = Records(push.work);
     sizes.v[0] = uvec4((total + 63u) / 64u, 1u, 1u, total);
     sizes.v[1] = uvec4((nodes + 63u) / 64u, 1u, 1u, nodes);
@@ -257,40 +241,65 @@ void place_triangle(uint me) {
                                            float(m.w[13] & 0xffffffu), float(geometry >> 1u));
 }
 
+// The tree: leaf j holds the (up to) 4 triangles from 4 * j on, in sorted order. Above the
+// leaves is a radix tree (Karras 2012): each node splits its leaves where the highest bit of
+// their keys changes, which is a border in space. With L leaves, nodes 0 to L - 2 are the
+// inner ones (0 is the top) and leaf j is node L - 1 + j.
+
+// How many leading bits the keys of leaves a and b share; -1 if there is no leaf b.
+int shared_bits(int a, int b, int leaves) {
+    if (b < 0 || b >= leaves) return -1;
+    Pairs pairs = Pairs(at(push.work, kSortAt));
+    // Without sorting (push.objects is 0 in this step) only the leaf numbers count.
+    uint ka = push.objects == 0u ? 0u : pairs.p[uint(a) * kLeaf].x;
+    uint kb = push.objects == 0u ? 0u : pairs.p[uint(b) * kLeaf].x;
+    if (ka != kb) return 31 - findMSB(ka ^ kb);
+    return 63 - findMSB(uint(a ^ b));  // equal keys: the leaf numbers decide
+}
+
 void make_node(uint me) {
     Records sizes = Records(push.work);
     uint total = sizes.v[0].w, nodes = sizes.v[1].w;
     if (me >= nodes) return;
-    // Walk down from the top to find which triangles this node holds.
-    uint node = 0u, first = 0u, count = total;
-    while (node != me) {
-        uint right = node + 1u + nodes_of(count / 2u);
-        if (me < right) {
-            node = node + 1u;
-            count /= 2u;
-        } else {
-            node = right;
-            first += count / 2u;
-            count -= count / 2u;
-        }
-    }
     Vectors scene = Vectors(push.scene);
-    uint corners = 1u + nodes * 2u;
-    vec3 lo = vec3(1e30), hi = vec3(-1e30);
-    bool leaf = count <= kLeaf;
-    if (!leaf) {  // filled in later from its two children, by merge_node
-        scene.v[1u + me * 2u] = vec4(lo, float(me + 1u + nodes_of(count / 2u)));
-        scene.v[2u + me * 2u] = vec4(hi, 0.0);
+    int leaves = int((total + kLeaf - 1u) / kLeaf), i = int(me);
+    if (i >= leaves - 1) {  // a leaf
+        uint first = uint(i - (leaves - 1)) * kLeaf, count = min(kLeaf, total - first);
+        uint corners = 1u + nodes * 2u;
+        vec3 lo = vec3(1e30), hi = vec3(-1e30);
+        for (uint t = first; t < first + count; t++)
+            for (uint k = 0u; k < 3u; k++) {
+                lo = min(lo, scene.v[corners + t * 4u + k].xyz);
+                hi = max(hi, scene.v[corners + t * 4u + k].xyz);
+            }
+        vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
+        scene.v[1u + me * 2u] = vec4(lo - extra, float(first));  // as in capture.cpp
+        scene.v[2u + me * 2u] = vec4(hi + extra, float(count));
         return;
     }
-    for (uint i = first; i < first + count; i++)
-        for (uint k = 0u; k < 3u; k++) {
-            lo = min(lo, scene.v[corners + i * 4u + k].xyz);
-            hi = max(hi, scene.v[corners + i * 4u + k].xyz);
-        }
-    vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
-    scene.v[1u + me * 2u] = vec4(lo - extra, float(first));  // as in capture.cpp
-    scene.v[2u + me * 2u] = vec4(hi + extra, float(count));
+    // Which way the node's leaves go from leaf i, and how far.
+    int way = shared_bits(i, i + 1, leaves) > shared_bits(i, i - 1, leaves) ? 1 : -1;
+    int outside = shared_bits(i, i - way, leaves);
+    int most = 2;
+    while (shared_bits(i, i + most * way, leaves) > outside) most *= 2;
+    int far = 0;
+    for (int t = most / 2; t >= 1; t /= 2)
+        if (shared_bits(i, i + (far + t) * way, leaves) > outside) far += t;
+    int other = i + far * way;
+    // Where the leaves split.
+    int own = shared_bits(i, other, leaves);
+    int split = 0, t = far;
+    do {
+        t = (t + 1) / 2;
+        if (shared_bits(i, i + (split + t) * way, leaves) > own) split += t;
+    } while (t > 1);
+    int middle = i + split * way + min(way, 0);
+    int left = min(i, other) == middle ? leaves - 1 + middle : middle;
+    int right = max(i, other) == middle + 1 ? leaves + middle : middle + 1;
+    // w: the left child, and (below 0, which marks an inner node) the right child.
+    // The box is filled in later from the children, by merge_node.
+    scene.v[1u + me * 2u] = vec4(vec3(1e30), float(left));
+    scene.v[2u + me * 2u] = vec4(vec3(-1e30), -float(right));
 }
 
 // The box around two children. Run once per level of the tree, so boxes move up to the top.
@@ -298,12 +307,13 @@ void merge_node(uint me) {
     if (me >= Records(push.work).v[1].w) return;
     Vectors scene = Vectors(push.scene);
     vec4 low = scene.v[1u + me * 2u];
-    if (scene.v[2u + me * 2u].w != 0.0) return;  // a leaf
-    uint left = me + 1u, right = uint(low.w);
+    float mark = scene.v[2u + me * 2u].w;
+    if (mark > 0.0) return;  // a leaf
+    uint left = uint(low.w), right = uint(-mark);
     scene.v[1u + me * 2u] =
         vec4(min(scene.v[1u + left * 2u].xyz, scene.v[1u + right * 2u].xyz), low.w);
     scene.v[2u + me * 2u] =
-        vec4(max(scene.v[2u + left * 2u].xyz, scene.v[2u + right * 2u].xyz), 0.0);
+        vec4(max(scene.v[2u + left * 2u].xyz, scene.v[2u + right * 2u].xyz), mark);
 }
 
 void main() {
