@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -26,6 +27,7 @@ const uint32_t kSlots = 4096;  // indirect sizes: used in turn
 const uint32_t kTableBytes = 5 * 16, kHeapBytes = 16;
 
 #define CALLS(X) \
+    X(CreatePipelineCache) X(DestroyPipelineCache) X(GetPipelineCacheData) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateRayTracingPipelinesKHR) \
     X(CreateComputePipelines) X(DestroyPipeline) X(GetRayTracingShaderGroupHandlesKHR) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
@@ -100,6 +102,9 @@ struct Device {
     std::unordered_map<VkCommandBuffer, Bound> bound;
     std::unordered_set<VkBuffer> addressable;
     unsigned made = 0, failed = 0;
+    // Built shaders, kept in a file: the driver did not reuse them by itself.
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    unsigned saved = 0, reused = 0;  // made when last saved; how many the cache had
     // Making them in the background.
     std::deque<std::unique_ptr<Job>> queue;
     std::unordered_map<VkPipeline, uint64_t> pending;  // not ready yet: the job's id
@@ -475,6 +480,49 @@ bool own(Job &job) {
     return true;
 }
 
+std::mutex g_file;  // one writer of the cache file at a time
+
+std::string cache_file() {
+    const char *dir = std::getenv("LOCALAPPDATA");
+    if (!dir) dir = std::getenv("TMPDIR");
+    return std::string(dir ? dir : ".") + "/gtx16_pipelines.bin";
+}
+
+// A file from another driver is ignored by the driver itself.
+void load_cache(Device &d) {
+    std::vector<char> data;
+    if (FILE *f = std::fopen(cache_file().c_str(), "rb")) {
+        char part[65536];
+        for (size_t n; (n = std::fread(part, 1, sizeof(part), f)) > 0;)
+            data.insert(data.end(), part, part + n);
+        std::fclose(f);
+    }
+    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.data();
+    if (d.CreatePipelineCache(d.handle, &info, nullptr, &d.cache) != VK_SUCCESS) d.cache = VK_NULL_HANDLE;
+    d.log("driver ray tracing: saved shaders loaded, %zu bytes", data.size());
+}
+
+// Call without g_lock. Written beside the old file first: the game is often force closed.
+void save_cache(Device &d) {
+    std::lock_guard<std::mutex> guard(g_file);
+    size_t size = 0;
+    if (!d.cache || d.GetPipelineCacheData(d.handle, d.cache, &size, nullptr) != VK_SUCCESS || !size) return;
+    std::vector<char> data(size);
+    if (d.GetPipelineCacheData(d.handle, d.cache, &size, data.data()) != VK_SUCCESS) return;
+    const std::string file = cache_file(), next = file + ".new";
+    FILE *f = std::fopen(next.c_str(), "wb");
+    bool ok = f && std::fwrite(data.data(), 1, size, f) == size;
+    if (f) ok &= std::fclose(f) == 0;
+    if (ok) {
+        std::remove(file.c_str());  // Windows does not rename onto a file
+        ok = std::rename(next.c_str(), file.c_str()) == 0;
+    }
+    d.log(ok ? "driver ray tracing: shaders saved, %zu bytes" : "driver ray tracing: could NOT save shaders (%zu bytes)",
+          size);
+}
+
 // Makes one ray tracing version. Call without g_lock: the driver can take seconds.
 void build(Device &d, Job &job) {
     const VkDevice device = d.handle;
@@ -517,11 +565,19 @@ void build(Device &d, Job &job) {
         create.pStages = stages;
         create.pGroups = groups;
         create.maxPipelineRayRecursionDepth = 1;
-        ok = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &create, nullptr,
+        VkPipelineCreationFeedback feedback{}, each[4]{};
+        VkPipelineCreationFeedbackCreateInfo asked{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+                                                   nullptr, &feedback, 4, each};
+        flags.pNext = &asked;
+        ok = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, d.cache, 1, &create, nullptr,
                                             &t.pipeline) == VK_SUCCESS &&
              d.GetRayTracingShaderGroupHandlesKHR(device, t.pipeline, 0, 3, sizeof(handles), handles) == VK_SUCCESS &&
              make_buffer(d, 2 * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true, t.records, &data);
         d.DestroyShaderModule(device, raygen, nullptr);
+        if (ok && (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)) {
+            std::lock_guard<std::mutex> guard(g_lock);
+            d.reused++;
+        }
     }
 
     std::lock_guard<std::mutex> guard(g_lock);
@@ -569,12 +625,19 @@ void work(Device &d) {
         lock.unlock();
         build(d, *job);
         lock.lock();
+        // Save every 10, and when the queue is empty.
+        if (d.made > d.saved && (d.queue.empty() || d.made >= d.saved + 10)) {
+            d.saved = d.made;
+            lock.unlock();
+            save_cache(d);
+            lock.lock();
+        }
     }
     if (--d.workers == 0 && !d.stopping)
         d.log("driver ray tracing: background done, %u pipelines ready after %.1f s, %llu dispatches did not wait, "
-              "shader fingerprint %llx",
+              "shader fingerprint %llx, %u came ready from the saved file",
               d.made, std::chrono::duration<double>(std::chrono::steady_clock::now() - d.since).count(), d.early,
-              (unsigned long long)d.print);
+              (unsigned long long)d.print, d.reused);
     g_idle.notify_all();
 }
 }  // namespace
@@ -629,6 +692,7 @@ void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
         return;
     }
     log("driver ray tracing: on");
+    load_cache(d);
     std::lock_guard<std::mutex> guard(g_lock);
     g_devices[key(device)] = std::move(d);
 }
@@ -660,6 +724,7 @@ void drv_destroy(VkDevice device) {
     for (auto &t : d->tables) free_buffer(*d, t.second);
     free_buffer(*d, d->sizes);
     free_buffer(*d, d->heap);
+    if (d->cache) d->DestroyPipelineCache(device, d->cache, nullptr);
     d->DestroyPipeline(device, d->groups, nullptr);
     d->DestroyShaderModule(device, d->hit, nullptr);
     d->DestroyShaderModule(device, d->miss, nullptr);
