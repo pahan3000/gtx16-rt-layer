@@ -104,6 +104,7 @@ struct Device {
     std::deque<std::unique_ptr<Job>> queue;
     std::unordered_map<VkPipeline, uint64_t> pending;  // not ready yet: the job's id
     uint64_t jobs = 0;
+    uint64_t print = 0;  // of all rewritten shaders: equal in two runs if they are the same
     unsigned workers = 0;
     bool stopping = false;
     std::chrono::steady_clock::time_point since;  // when the first worker started
@@ -570,8 +571,10 @@ void work(Device &d) {
         lock.lock();
     }
     if (--d.workers == 0 && !d.stopping)
-        d.log("driver ray tracing: background done, %u pipelines ready after %.1f s, %llu dispatches did not wait",
-              d.made, std::chrono::duration<double>(std::chrono::steady_clock::now() - d.since).count(), d.early);
+        d.log("driver ray tracing: background done, %u pipelines ready after %.1f s, %llu dispatches did not wait, "
+              "shader fingerprint %llx",
+              d.made, std::chrono::duration<double>(std::chrono::steady_clock::now() - d.since).count(), d.early,
+              (unsigned long long)d.print);
     g_idle.notify_all();
 }
 }  // namespace
@@ -704,6 +707,9 @@ void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCr
             return;
         }
         job->id = ++d->jobs;
+        uint64_t one = 1469598103934665603ull;  // FNV-1a
+        for (const uint32_t word : code) one = (one ^ word) * 1099511628211ull;
+        d->print += one;  // a sum: the order they come in may differ
         d->pending[compute] = job->id;
         if (later) {
             d->queue.push_back(std::move(job));

@@ -10,7 +10,8 @@
 inline bool g_stable = false;  // the device has bufferDeviceAddressCaptureReplay turned on
 
 struct Stable {
-    uint64_t buffer = 0, memory = 0;  // last run's, or 0
+    uint64_t buffer = 0, memory = 0;  // last run's, or 0. Some drivers always give 0 for buffer
+    uint64_t address = 0;           // last run's device address
     std::string file;
 
     explicit Stable(const char *name) {
@@ -19,8 +20,10 @@ struct Stable {
         file = std::string(dir ? dir : ".") + "/gtx16_address_" + name + ".txt";
         if (!g_stable) return;
         if (FILE *f = std::fopen(file.c_str(), "r")) {
-            unsigned long long b = 0, m = 0;
-            if (std::fscanf(f, "%llx %llx", &b, &m) == 2) buffer = b, memory = m;
+            unsigned long long b = 0, m = 0, a = 0;
+            const int got = std::fscanf(f, "%llx %llx %llx", &b, &m, &a);
+            if (got >= 2) buffer = b, memory = m;
+            if (got == 3) address = a;
             std::fclose(f);
         }
     }
@@ -72,15 +75,18 @@ struct Stable {
         if (!of_memory)
             of_memory = (PFN_vkGetDeviceMemoryOpaqueCaptureAddress)gdpa(
                 device, "vkGetDeviceMemoryOpaqueCaptureAddressKHR");
-        if (!of_buffer || !of_memory) return;
+        auto real = (PFN_vkGetBufferDeviceAddress)gdpa(device, "vkGetBufferDeviceAddress");
+        if (!real) real = (PFN_vkGetBufferDeviceAddress)gdpa(device, "vkGetBufferDeviceAddressKHR");
+        if (!of_buffer || !of_memory || !real) return;
         const VkBufferDeviceAddressInfo one{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, b};
         const VkDeviceMemoryOpaqueCaptureAddressInfo two{
             VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO, nullptr, m};
         const unsigned long long now = of_buffer(device, &one), mem = of_memory(device, &two);
-        log("shader address: %s", !buffer ? "new (first run, or the old one was taken)"
-                                  : now == buffer ? "same as last run" : "CHANGED");
+        const unsigned long long at = real(device, &one);
+        log("shader address: %llx, %s", at, !address ? "nothing saved to compare with"
+                                           : at == address ? "same as last run" : "CHANGED");
         if (FILE *f = std::fopen(file.c_str(), "w")) {
-            std::fprintf(f, "%llx %llx\n", now, mem);
+            std::fprintf(f, "%llx %llx %llx\n", now, mem, at);
             std::fclose(f);
         }
     }
