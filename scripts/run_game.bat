@@ -91,7 +91,10 @@ $env:VK_ADD_LAYER_PATH = $here
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
 $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
 # Crash test: with no hits the program's scene is not traced at all.
-$mode = Read-Host 'Press Enter to play, or type FULL (also build the old scene), MISS or HIT'
+$mode = Read-Host 'Press Enter to play, or type CRASH (play with crash tracking), FULL (also build the old scene), MISS or HIT'
+# Crash tracking costs some speed, so it is only on when asked for.
+$crash = $mode -eq 'CRASH'
+$env:GTX16_CRUMBS = if ($crash) { '1' } else { '0' }
 $miss = $mode -eq 'MISS'
 $env:GTX16_HIT = if ($mode -eq 'HIT') { '1' } else { '0' }
 $env:GTX16_TRIANGLE = if ($miss) { '0' } else { '1' }
@@ -104,8 +107,8 @@ $env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # Also with Easy Anti-Cheat: it only changes the card name that DXVK reports.
 $env:DXVK_CONFIG = 'dxgi.hideNvidiaGpu = False'
 $env:VKD3D_DEBUG = 'info'
-# If the card is lost, vkd3d-proton writes what the driver reports about it to vkd3d.log.
-$env:VKD3D_CONFIG = (@($env:VKD3D_CONFIG, 'fault') | Where-Object { $_ }) -join ','
+# CRASH: if the card is lost, vkd3d-proton writes what the driver reports about it to vkd3d.log.
+if ($crash) { $env:VKD3D_CONFIG = (@($env:VKD3D_CONFIG, 'fault') | Where-Object { $_ }) -join ',' }
 $env:DXVK_LOG_PATH = $logs
 $env:VKD3D_LOG_FILE = Join-Path $logs 'vkd3d.log'
 

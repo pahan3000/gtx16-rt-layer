@@ -129,18 +129,29 @@ bool make_buffer(Device &d, VkDeviceSize size, VkBufferUsageFlags usage, bool ma
     if (d.CreateBuffer(d.handle, &info, nullptr, &out.buffer) != VK_SUCCESS) return false;
     VkMemoryRequirements need;
     d.GetBufferMemoryRequirements(d.handle, out.buffer, &need);
-    const VkMemoryPropertyFlags want =
-        mapped ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-               : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags, need.size, 0};
-    while (allocate.memoryTypeIndex < d.memory.memoryTypeCount &&
-           (!(need.memoryTypeBits >> allocate.memoryTypeIndex & 1) ||
-            (d.memory.memoryTypes[allocate.memoryTypeIndex].propertyFlags & want) != want))
-        allocate.memoryTypeIndex++;
-    if (allocate.memoryTypeIndex == d.memory.memoryTypeCount ||
-        d.AllocateMemory(d.handle, &allocate, nullptr, &out.memory) != VK_SUCCESS ||
+    // The graphics card reads these while tracing, so video memory first, also for the ones we
+    // write from here. That part of video memory is small: if it is full, use normal memory.
+    const VkMemoryPropertyFlags wanted[2] = {
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | (mapped ? host : 0),
+        mapped ? host : VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    bool given = false;
+    for (int pass = 0; pass < 2 && !given; pass++)
+        for (uint32_t i = 0; i < d.memory.memoryTypeCount && !given; i++) {
+            if (!(need.memoryTypeBits >> i & 1) ||
+                (d.memory.memoryTypes[i].propertyFlags & wanted[pass]) != wanted[pass])
+                continue;
+            allocate.memoryTypeIndex = i;
+            given = d.AllocateMemory(d.handle, &allocate, nullptr, &out.memory) == VK_SUCCESS;
+        }
+    if (given && size >= kRecords * kRecordSize)
+        d.log("driver ray tracing: hit table in %s memory",
+              d.memory.memoryTypes[allocate.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                  ? "video" : "normal");
+    if (!given ||
         d.BindBufferMemory(d.handle, out.buffer, out.memory, 0) != VK_SUCCESS ||
         (mapped && d.MapMemory(d.handle, out.memory, 0, size, 0, data) != VK_SUCCESS))
         return false;
