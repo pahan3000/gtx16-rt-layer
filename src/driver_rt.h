@@ -13,7 +13,8 @@ bool drv_features(const VkDeviceCreateInfo &info);
 void drv_device(VkDevice device, VkPhysicalDevice gpu, PFN_vkGetDeviceProcAddr gdpa,
                 const VkPhysicalDeviceMemoryProperties &memory, DriverLog log);
 // Without our own scene: a few bytes that hold the address of the program's descriptor heap,
-// which the ray generation shaders read. Returns their address, or 0 if that did not work.
+// and the scene it built last. Returns the address to give the shaders as the scene buffer's
+// address (heap: kHeapOffset after it), or 0 if that did not work.
 uint64_t drv_heap_slot(VkDevice device);
 void drv_destroy(VkDevice device);
 bool drv_on(VkDevice device);

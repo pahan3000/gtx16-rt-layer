@@ -819,7 +819,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             const uint64_t slot = drv_heap_slot(*out);
             if (slot) {
                 data.driver_only = true;
-                data.scene = slot - kHeapOffset;  // the shaders read the heap's address there
+                data.scene = slot;  // the shaders read the heap's address and the scene there
                 logf("our own scene is OFF: jobs the driver cannot trace hit nothing");
             }
         }

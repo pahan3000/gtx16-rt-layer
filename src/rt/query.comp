@@ -1,11 +1,34 @@
 #version 460
 #extension GL_EXT_ray_tracing : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 // The same four functions as in trace.comp, but the driver's ray tracing does the search.
 // The layer adds them to the program's shader, which then runs as a ray generation shader.
 // Each proceed() asks for the nearest see-through triangle that is farther than the last one,
 // so no extra any-hit shader is needed. (Two at exactly the same distance count as one.)
 // Compiled as a ray generation shader. After changing it run: python3 scripts/make_trace.py
 struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
+// The layer's table of scenes, as in trace.comp: v[kTable].xy marks the one built last, then
+// (acceleration structure address, mark) for each. The layer puts its address in place of the
+// two numbers in gtx16_scene.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Table { uvec4 v[]; };
+const uint kTable = 1u + 1572864u * 6u + 65536u * 6u, kScenes = 4u;
+
+// The acceleration structure to search. Often the program's one cannot be read from the shader
+// (wanted is 0, or not one we saw being built): then take the one built last, as trace.comp does.
+uvec2 gtx16_scene(uvec2 wanted) {
+    uvec2 first = uvec2(0x11111111u, 0x22222222u);
+    uvec2 latest = Table(first).v[kTable].xy;
+    uvec2 found = uvec2(0u);
+    for (uint k = 1u; k <= kScenes; k++) {
+        uvec4 entry = Table(first).v[kTable + k];
+        if ((entry.x | entry.y) == 0u) continue;
+        if (entry.x == wanted.x && entry.y == wanted.y) return wanted;
+        if (entry.z == latest.x && entry.w == latest.y) found = entry.xy;
+    }
+    return found;
+}
+
 // Same members as in trace.comp; the rewriter reads them by number.
 struct Query {
     vec4 origin;  // w: tmin
@@ -20,6 +43,7 @@ struct Query {
 layout(location = 0) rayPayloadEXT Hit payload;
 
 void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, vec3 dir, float tmax, uvec2 wanted) {
+    uvec2 search = gtx16_scene(wanted);
     Hit none;
     none.hit = vec4(0.0);
     none.ids = vec4(0.0);
@@ -27,9 +51,9 @@ void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, 
     for (int k = 0; k < 6; k++) none.place[k] = vec4(0.0);
     q.origin = vec4(origin, tmin);
     q.dir = vec4(dir, tmax);
-    q.info = uvec4(flags, mask, 0u, (wanted.x | wanted.y) == 0u ? 1u : 0u);
+    q.info = uvec4(flags, mask, 0u, (search.x | search.y) == 0u ? 1u : 0u);
     q.walk = uvec4(floatBitsToUint(tmin), 0u, 0u, 0u);
-    q.from = uvec4(wanted, 0u, 0u);
+    q.from = uvec4(search, 0u, 0u);
     q.stack[0] = 0u;
     q.committed = none;
     q.candidate = none;

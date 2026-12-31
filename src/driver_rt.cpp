@@ -14,13 +14,17 @@ namespace {
 // One hit record for each shader table offset an object can have (64 bytes each).
 const uint32_t kRecords = 65536, kRecordSize = 64;
 const uint32_t kSlots = 4096;  // indirect sizes: used in turn
+// Without our own scene, a small table laid out like the end of our scene buffer: the mark of
+// the scene built last, 4 entries (address, mark) of which we use one, then the heap's address.
+const uint32_t kTableBytes = 5 * 16, kHeapBytes = 16;
 
 #define CALLS(X) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateRayTracingPipelinesKHR) \
     X(CreateComputePipelines) X(DestroyPipeline) X(GetRayTracingShaderGroupHandlesKHR) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
     X(BindBufferMemory) X(MapMemory) X(GetBufferDeviceAddress) X(CmdBindPipeline) X(CmdDispatch) \
-    X(CmdPushDataEXT) X(CmdPipelineBarrier) X(CmdUpdateBuffer) X(CmdBindResourceHeapEXT) X(CmdTraceRaysKHR) X(CmdTraceRaysIndirectKHR)
+    X(CmdPushDataEXT) X(CmdPipelineBarrier) X(CmdUpdateBuffer) X(CmdBindResourceHeapEXT) X(GetAccelerationStructureDeviceAddressKHR) \
+    X(CmdBuildAccelerationStructuresKHR) X(CmdTraceRaysKHR) X(CmdTraceRaysIndirectKHR)
 
 struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -55,6 +59,8 @@ struct Device {
 #endif
     PFN_vkCreateBuffer create_buffer = nullptr;
     PFN_vkCmdBindResourceHeapEXT bind_heap = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresKHR build = nullptr;
+    uint32_t objects = 0;  // in the largest scene the program has built
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
 
@@ -222,8 +228,35 @@ VKAPI_ATTR void VKAPI_CALL CmdBindResourceHeapEXT(VkCommandBuffer cmd, const VkB
     if (!d.heap.buffer) return;
     barrier(d, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     const uint64_t address = info->heapRange.address;
-    d.CmdUpdateBuffer(cmd, d.heap.buffer, 0, sizeof(address), &address);
+    d.CmdUpdateBuffer(cmd, d.heap.buffer, kTableBytes, sizeof(address), &address);
     barrier(d, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+}
+
+// Remembers the program's scene: the top level structure with the most objects (small extra
+// scenes do not replace it).
+VKAPI_ATTR void VKAPI_CALL CmdBuildAccelerationStructuresKHR(
+    VkCommandBuffer cmd, uint32_t count, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
+    const VkAccelerationStructureBuildRangeInfoKHR *const *ranges) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    Device &d = *find(cmd);
+    d.build(cmd, count, infos, ranges);
+    if (!d.heap.buffer) return;
+    for (uint32_t i = 0; i < count; i++) {
+        if (infos[i].type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR || !infos[i].geometryCount)
+            continue;
+        const uint32_t objects = ranges[i][0].primitiveCount;
+        if (!objects || objects < d.objects / 2) continue;
+        if (!d.objects) d.log("driver ray tracing: found the program's scene, %u objects", objects);
+        if (objects > d.objects) d.objects = objects;
+        VkAccelerationStructureDeviceAddressInfoKHR where{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr,
+            infos[i].dstAccelerationStructure};
+        const uint64_t address = d.GetAccelerationStructureDeviceAddressKHR(d.handle, &where);
+        const uint32_t table[8] = {1, 0, 0, 0, uint32_t(address), uint32_t(address >> 32), 1, 0};
+        barrier(d, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        d.CmdUpdateBuffer(cmd, d.heap.buffer, 0, sizeof(table), table);
+        barrier(d, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
@@ -380,9 +413,11 @@ void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
 uint64_t drv_heap_slot(VkDevice device) {
     std::lock_guard<std::mutex> guard(g_lock);
     Device *d = find(device);
-    void *unused;
-    if (!d || !make_buffer(*d, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, d->heap, &unused)) return 0;
-    return d->heap.address;
+    void *data = nullptr;
+    if (!d || !make_buffer(*d, kTableBytes + kHeapBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, d->heap, &data))
+        return 0;
+    std::memset(data, 0, kTableBytes + kHeapBytes);
+    return d->heap.address + kTableBytes - kHeapOffset;
 }
 
 void drv_destroy(VkDevice device) {
@@ -517,6 +552,7 @@ PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunctio
 #endif
     TRACK(CreateBuffer, create_buffer)
     TRACK(CmdBindResourceHeapEXT, bind_heap)
+    TRACK(CmdBuildAccelerationStructuresKHR, build)
     TRACK(DestroyBuffer, destroy_buffer)
     TRACK(DestroyPipeline, destroy_pipeline)
 #undef TRACK
