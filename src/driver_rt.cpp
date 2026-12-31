@@ -64,7 +64,7 @@ struct Device {
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
 
-    VkShaderModule hit = VK_NULL_HANDLE, miss = VK_NULL_HANDLE;
+    VkShaderModule hit = VK_NULL_HANDLE, seen = VK_NULL_HANDLE, miss = VK_NULL_HANDLE;
     VkPipeline groups = VK_NULL_HANDLE;
     Buffer sizes, heap;  // heap: only without our own scene
     uint32_t slot = 0;
@@ -387,6 +387,7 @@ void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
         return;
     }
     d.hit = make_module(d, kHitSpv, sizeof(kHitSpv));
+    d.seen = make_module(d, kSeenSpv, sizeof(kSeenSpv));
     d.miss = make_module(d, kMissSpv, sizeof(kMissSpv));
     // The small compute shader for indirect sizes.
     VkPipelineCreateFlags2CreateInfo flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
@@ -397,7 +398,7 @@ void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
     info.stage.module = make_module(d, kGroupsSpv, sizeof(kGroupsSpv));
     info.stage.pName = "main";
     void *unused;
-    ok = d.hit && d.miss && info.stage.module &&
+    ok = d.hit && d.seen && d.miss && info.stage.module &&
          d.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &d.groups) == VK_SUCCESS &&
          make_buffer(d, kSlots * 16, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, d.sizes, &unused);
     if (info.stage.module) d.DestroyShaderModule(device, info.stage.module, nullptr);
@@ -434,6 +435,7 @@ void drv_destroy(VkDevice device) {
     d->DestroyPipeline(device, d->groups, nullptr);
     d->DestroyShaderModule(device, d->hit, nullptr);
     d->DestroyShaderModule(device, d->miss, nullptr);
+    d->DestroyShaderModule(device, d->seen, nullptr);
     g_devices.erase(key(device));
 }
 
@@ -458,7 +460,7 @@ void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCr
     }
     VkShaderModule raygen = make_module(*d, code.data(), code.size() * 4);
     if (!raygen) return;
-    VkPipelineShaderStageCreateInfo stages[3];
+    VkPipelineShaderStageCreateInfo stages[4];
     stages[0] = info.stage;
     stages[0].stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     stages[0].module = raygen;
@@ -479,6 +481,9 @@ void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCr
     stages[2] = stages[1];
     stages[2].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
     stages[2].module = d->hit;
+    stages[3] = stages[1];
+    stages[3].stage = VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+    stages[3].module = d->seen;
     VkRayTracingShaderGroupCreateInfoKHR groups[3];
     for (uint32_t k = 0; k < 3; k++) {
         groups[k] = {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
@@ -486,12 +491,14 @@ void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCr
                                : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
         groups[k].generalShader = k < 2 ? k : VK_SHADER_UNUSED_KHR;
         groups[k].closestHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : k;
-        groups[k].anyHitShader = groups[k].intersectionShader = VK_SHADER_UNUSED_KHR;
+        groups[k].anyHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : 3;
+        groups[k].intersectionShader = VK_SHADER_UNUSED_KHR;
     }
     VkPipelineCreateFlags2CreateInfo flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
     flags.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
     VkRayTracingPipelineCreateInfoKHR create{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, &flags};
-    create.stageCount = create.groupCount = 3;
+    create.stageCount = 4;
+    create.groupCount = 3;
     create.pStages = stages;
     create.pGroups = groups;
     create.maxPipelineRayRecursionDepth = 1;

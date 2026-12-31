@@ -4,7 +4,7 @@ import os, subprocess, tempfile
 
 root = os.path.join(os.path.dirname(__file__), "..")
 out = "// Made by scripts/make_rt.py. Do not edit.\n#pragma once\n#include <cstdint>\n"
-for name, source in (("kHitSpv", "hit.rchit"), ("kMissSpv", "miss.rmiss"), ("kGroupsSpv", "groups.comp")):
+for name, source in (("kHitSpv", "hit.rchit"), ("kSeenSpv", "hit.rahit"), ("kMissSpv", "miss.rmiss"), ("kGroupsSpv", "groups.comp")):
     spv = os.path.join(tempfile.mkdtemp(), "t.spv")
     subprocess.run(["glslangValidator", "--target-env", "vulkan1.2", os.path.join(root, "src/rt", source),
                     "-o", spv], check=True, stdout=subprocess.DEVNULL)

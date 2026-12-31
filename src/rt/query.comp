@@ -4,8 +4,8 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 // The same four functions as in trace.comp, but the driver's ray tracing does the search.
 // The layer adds them to the program's shader, which then runs as a ray generation shader.
-// Each proceed() asks for the nearest see-through triangle that is farther than the last one,
-// so no extra any-hit shader is needed. (Two at exactly the same distance count as one.)
+// Each proceed() asks for the nearest see-through triangle that is farther than the last one.
+// (Two at exactly the same distance count as one.)
 // Compiled as a ray generation shader. After changing it run: python3 scripts/make_trace.py
 struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
 // The layer's table of scenes, as in trace.comp: v[kTable].xy marks the one built last, then
@@ -40,7 +40,9 @@ struct Query {
     Hit committed;
     Hit candidate;
 };
-layout(location = 0) rayPayloadEXT Hit payload;
+// seen: the nearest see-through triangle at "from" or farther (hit.w 1: there is one).
+struct Payload { Hit hit; Hit seen; float from; };
+layout(location = 0) rayPayloadEXT Payload payload;
 
 void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, vec3 dir, float tmax, uvec2 wanted) {
     uvec2 search = gtx16_scene(wanted);
@@ -67,12 +69,14 @@ void gtx16_confirm(inout Query q) {
     if ((q.info.x & 4u) != 0u) q.info.w = 1u;
 }
 
-// True: the nearest triangle that fits is in payload.
-bool gtx16_trace(Query q, uint flags, float tmin, float tmax) {
-    payload.hit = vec4(0.0);
+// One search of the scene: the nearest solid triangle ends up in payload.hit (the closest hit
+// shader), the nearest see-through one in payload.seen (the any hit shader).
+void gtx16_trace(Query q, uint flags, float tmin, float tmax, float from) {
+    payload.hit.hit = vec4(0.0);
+    payload.seen.hit = vec4(0.0);
+    payload.from = from;
     traceRayEXT(accelerationStructureEXT(q.from.xy), flags, q.info.y & 0xffu, 0, 0, 0,
                 q.origin.xyz, tmin, q.dir.xyz, tmax, 0);
-    return payload.hit.w != 0.0;
 }
 
 bool gtx16_proceed(inout Query q) {
@@ -80,24 +84,25 @@ bool gtx16_proceed(inout Query q) {
     if (q.info.w != 0u || (flags & 0x100u) != 0u) return false;
     // 1 opaque, 2 no opaque, 0x40 cull opaque, 0x80 cull no opaque, 8 skip closest hit
     uint asked = flags & ~8u;
-    if (q.info.z == 0u) {  // once: the nearest solid triangle
+    bool first = q.info.z == 0u;
+    float from = uintBitsToFloat(q.walk.x);
+    float limit = q.committed.hit.w != 0.0 ? q.committed.hit.x : q.dir.w;
+    // The first search finds both kinds. Later ones only need the see-through ones.
+    if (first || ((flags & 0x81u) == 0u && from <= limit)) {
         q.info.z = 1u;
-        if ((flags & 0x42u) == 0u) {
-            uint solid = (flags & 1u) != 0u ? asked : asked | 0x80u;
-            if (gtx16_trace(q, solid, q.origin.w, q.dir.w)) {
-                q.committed = payload;
-                if ((flags & 4u) != 0u) q.info.w = 1u;
-            }
+        if (first)
+            gtx16_trace(q, asked, q.origin.w, q.dir.w, from);
+        else
+            gtx16_trace(q, ((flags & 2u) != 0u ? asked : asked | 0x40u) & ~4u, from, limit, from);
+        if (first && payload.hit.hit.w != 0.0) {
+            q.committed = payload.hit;
+            limit = q.committed.hit.x;
+            if ((flags & 4u) != 0u) q.info.w = 1u;
         }
-    }
-    if (q.info.w == 0u && (flags & 0x81u) == 0u) {  // then the see-through ones, nearest first
-        float limit = q.committed.hit.w != 0.0 ? q.committed.hit.x : q.dir.w;
-        float from = uintBitsToFloat(q.walk.x);
-        uint through = (flags & 2u) != 0u ? asked : asked | 0x40u;
-        if (from <= limit && gtx16_trace(q, through & ~4u, from, limit)) {
-            q.candidate = payload;
+        if (q.info.w == 0u && payload.seen.hit.w != 0.0 && payload.seen.hit.x <= limit) {
+            q.candidate = payload.seen;
             q.candidate.hit.w = 0.0;  // 0: a triangle
-            q.walk.x = floatBitsToUint(payload.hit.x) + 1u;  // the next float
+            q.walk.x = floatBitsToUint(payload.seen.hit.x) + 1u;  // the next float
             return true;
         }
     }
