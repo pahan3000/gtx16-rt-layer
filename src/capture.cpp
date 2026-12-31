@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "stable.h"
 #include "build_shader.h"
 #include "sort_shader.h"
 
@@ -400,8 +401,12 @@ bool make_scene(Capture &c, Scene &scene, VkDeviceSize bytes) {
     info.size = bytes;
     info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    // Only the first scene: its address is the one in the shaders.
+    const bool keep = &scene == &c.scenes[0];
+    Stable stable("scene");
     if (!c.GetBufferDeviceAddress ||
-        c.CreateBuffer(c.device, &info, nullptr, &scene.buffer) != VK_SUCCESS)
+        (keep ? stable.create(c.CreateBuffer, c.device, info, &scene.buffer)
+              : c.CreateBuffer(c.device, &info, nullptr, &scene.buffer)) != VK_SUCCESS)
         return false;
     VkMemoryRequirements need;
     c.GetBufferMemoryRequirements(c.device, scene.buffer, &need);
@@ -421,7 +426,8 @@ bool make_scene(Capture &c, Scene &scene, VkDeviceSize bytes) {
     auto take = [&](uint32_t type) {
         allocate.memoryTypeIndex = type;
         return type < memory.memoryTypeCount &&
-               c.AllocateMemory(c.device, &allocate, nullptr, &scene.memory) == VK_SUCCESS;
+               (keep ? stable.allocate(c.AllocateMemory, c.device, allocate, flags, &scene.memory)
+                     : c.AllocateMemory(c.device, &allocate, nullptr, &scene.memory)) == VK_SUCCESS;
     };
     const bool local = take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ||
                        take(find(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0));  // e.g. shared memory
@@ -986,3 +992,8 @@ void capture_destroy(Capture *c) {
 }
 
 uint64_t capture_address(const Capture *c) { return c->scenes[0].address; }
+
+void capture_keep_address(const Capture *c, PFN_vkGetDeviceProcAddr gdpa) {
+    // Read again before saving, to say if the address was reused.
+    Stable("scene").save(gdpa, c->device, c->scenes[0].buffer, c->scenes[0].memory, c->log);
+}

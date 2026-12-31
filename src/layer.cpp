@@ -11,6 +11,7 @@
 #include <windows.h>
 #endif
 #include "driver_rt.h"
+#include "stable.h"
 #include "rayquery.h"
 
 #include <atomic>
@@ -770,6 +771,26 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
         }
     }
 
+    // Also the feature that lets the next run get the same address, if the card has it.
+    VkBool32 *replay = nullptr, old_replay = VK_FALSE;
+    if (fake && triangle_mode()) {
+        VkPhysicalDeviceBufferDeviceAddressFeatures can{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+        VkPhysicalDeviceFeatures2 all{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &can};
+        if (inst.features2) inst.features2(gpu, &all);
+        for (auto *s = (VkBaseOutStructure *)changed.pNext; s && !replay; s = s->pNext) {
+            if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+                replay = &((VkPhysicalDeviceVulkan12Features *)s)->bufferDeviceAddressCaptureReplay;
+            else if (s->sType == address.sType)
+                replay = &((VkPhysicalDeviceBufferDeviceAddressFeatures *)s)->bufferDeviceAddressCaptureReplay;
+        }
+        g_stable = replay && can.bufferDeviceAddressCaptureReplay;
+        if (replay) {
+            old_replay = *replay;
+            if (g_stable) *replay = VK_TRUE;
+        }
+    }
+
     const bool driver = fake && triangle_mode() && drv_features(changed);
     if (fake) {
         // Says which layer file runs and why, so a wrong one is easy to spot.
@@ -786,6 +807,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
              driver ? "yes" : "no", set("GTX16_DRIVER_RT"), set("GTX16_SKIP_DRIVER"), set("GTX16_NO_OWN_SCENE"));
     }
     VkResult result = create(gpu, &changed, alloc, out);
+    if (replay) *replay = old_replay;
     if (flag) *flag = old;
     if (before) before->pNext = removed;  // give the program its list back
     logf("vkCreateDevice result: %d", (int)result);
@@ -847,6 +869,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             data.capture = capture_create(*out, gdpa, memory, about.limits.timestampPeriod, logf,
                                           family, set_loader_data);
             data.scene = capture_address(data.capture);
+            if (data.scene) capture_keep_address(data.capture, gdpa);
         }
         if (!data.scene) logf("could not make the scene buffer: every ray misses");
         if (data.scene && driver && !drv_on(*out)) drv_device(*out, gpu, gdpa, memory, logf);

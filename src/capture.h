@@ -15,5 +15,6 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 void capture_destroy(Capture *capture);
 void capture_report(Capture *capture);  // logs what the rays did since the last call
 uint64_t capture_address(const Capture *capture);  // where the shader finds the BVH
+void capture_keep_address(const Capture *capture, PFN_vkGetDeviceProcAddr gdpa);  // for the next run
 // Our version of a device function, or null if we do not watch it.
 PFN_vkVoidFunction capture_hook(const char *name);

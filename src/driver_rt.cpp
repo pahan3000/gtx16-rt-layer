@@ -1,5 +1,6 @@
 #include "driver_rt.h"
 #include "rt_spv.h"
+#include "stable.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -68,6 +69,7 @@ struct Job {
 struct Device {
     VkDevice handle = VK_NULL_HANDLE;
     DriverLog log = nullptr;
+    PFN_vkGetDeviceProcAddr get = nullptr;
     VkPhysicalDeviceMemoryProperties memory{};
 #define FIELD(n) PFN_vk##n n = nullptr;
     CALLS(FIELD)
@@ -122,11 +124,13 @@ Device *find(const void *handle) {
 }
 
 bool make_buffer(Device &d, VkDeviceSize size, VkBufferUsageFlags usage, bool mapped, Buffer &out,
-                 void **data) {
+                 void **data, Stable *stable = nullptr) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
     info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    if (d.CreateBuffer(d.handle, &info, nullptr, &out.buffer) != VK_SUCCESS) return false;
+    if ((stable ? stable->create(d.CreateBuffer, d.handle, info, &out.buffer)
+                : d.CreateBuffer(d.handle, &info, nullptr, &out.buffer)) != VK_SUCCESS)
+        return false;
     VkMemoryRequirements need;
     d.GetBufferMemoryRequirements(d.handle, out.buffer, &need);
     const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -145,7 +149,8 @@ bool make_buffer(Device &d, VkDeviceSize size, VkBufferUsageFlags usage, bool ma
                 (d.memory.memoryTypes[i].propertyFlags & wanted[pass]) != wanted[pass])
                 continue;
             allocate.memoryTypeIndex = i;
-            given = d.AllocateMemory(d.handle, &allocate, nullptr, &out.memory) == VK_SUCCESS;
+            given = (stable ? stable->allocate(d.AllocateMemory, d.handle, allocate, flags, &out.memory)
+                            : d.AllocateMemory(d.handle, &allocate, nullptr, &out.memory)) == VK_SUCCESS;
         }
     if (given && size >= kRecords * kRecordSize)
         d.log("driver ray tracing: hit table in %s memory",
@@ -590,6 +595,7 @@ void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
     Device d;
     d.handle = device;
     d.log = log;
+    d.get = gdpa;
     d.memory = memory;
     bool ok = true;
 #define LOAD(n) ok &= (d.n = (PFN_vk##n)gdpa(device, "vk" #n)) != nullptr;
@@ -628,8 +634,11 @@ uint64_t drv_heap_slot(VkDevice device) {
     std::lock_guard<std::mutex> guard(g_lock);
     Device *d = find(device);
     void *data = nullptr;
-    if (!d || !make_buffer(*d, kTableBytes + kHeapBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, d->heap, &data))
+    Stable stable("driver");
+    if (!d || !make_buffer(*d, kTableBytes + kHeapBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, d->heap, &data,
+                           &stable))
         return 0;
+    stable.save(d->get, device, d->heap.buffer, d->heap.memory, d->log);
     std::memset(data, 0, kTableBytes + kHeapBytes);
     return d->heap.address + kTableBytes - kHeapOffset;
 }
