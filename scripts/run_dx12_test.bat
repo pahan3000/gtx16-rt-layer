@@ -43,4 +43,9 @@ if exist logs\gtx16_dx12_layer.log (findstr /c:"layer loaded" /c:"engine:" /c:"G
 echo.
 powershell -NoProfile -Command "Compress-Archive -Path 'logs\*' -DestinationPath 'logs.zip' -Force"
 echo Logs are in the 'logs' folder and in logs.zip
-pause
+rem Close by itself only if both runs passed and the layer was loaded.
+set "BAD="
+findstr /c:"RESULT: PASS" logs\gtx16_dx12test.txt >nul || set "BAD=1"
+findstr /c:"RESULT: PASS" logs\gtx16_dx12test_skip.txt >nul || set "BAD=1"
+if not exist logs\gtx16_dx12_layer.log set "BAD=1"
+if defined BAD (pause) else (timeout /t 3 >nul)

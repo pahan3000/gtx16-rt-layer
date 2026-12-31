@@ -49,4 +49,8 @@ if exist logs\gtx16_layer.log (type logs\gtx16_layer.log) else (echo No layer lo
 echo.
 powershell -NoProfile -Command "Compress-Archive -Path 'logs\*' -DestinationPath 'logs.zip' -Force"
 echo Logs are in the 'logs' folder and in logs.zip
-pause
+rem Close by itself only if all runs passed and the layer was loaded.
+set "BAD="
+for %%F in (gtx16_test gtx16_test_skip gtx16_test_unsorted) do findstr /c:"RESULT: PASS" logs\%%F.txt >nul || set "BAD=1"
+if not exist logs\gtx16_layer.log set "BAD=1"
+if defined BAD (pause) else (timeout /t 3 >nul)

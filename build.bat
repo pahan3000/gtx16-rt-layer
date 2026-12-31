@@ -2,7 +2,10 @@
 set "SELF=%~f0"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:SELF); iex $t.Substring($t.LastIndexOf('#PSSTART'))"
 set "RC=%ERRORLEVEL%"
-if not "%~1"=="nopause" pause
+rem On success the window closes by itself after a moment. With an error it stays open.
+if not "%~1"=="nopause" (
+    if "%RC%"=="0" (timeout /t 3 >nul) else pause
+)
 exit /b %RC%
 #PSSTART
 # Builds everything on this PC into the "out" folder. Later builds only redo what changed.

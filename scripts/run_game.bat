@@ -2,7 +2,8 @@
 set "SELF=%~f0"
 set "GTX16_GAME=%~1"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:SELF); iex $t.Substring($t.LastIndexOf('#PSSTART'))"
-pause
+rem The window closes by itself, unless something went wrong.
+if errorlevel 1 pause
 exit /b
 #PSSTART
 # Starts one DirectX 12 game through vkd3d-proton and our layer, then puts the game folder back.
@@ -114,6 +115,7 @@ $json = Join-Path $here 'gtx16_layer.json'
 $admin = $false
 try { $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators') } catch {}
 
+$failed = 0  # 1: keep the window open
 $began = Get-Date
 try {
     Restore-Game
@@ -147,11 +149,12 @@ try {
     }
     Stop-Game
 } catch {
+    $failed = 1
     Write-Host "PROBLEM: $_"
     Write-Host 'If it is about rights: right-click run_game.bat and choose "Run as administrator".'
 } finally {
     if ($admin) { reg delete $key /v $json /f | Out-Null }
-    try { Restore-Game } catch { Write-Host "Could not put the game files back. Close the game and run this again. $_" }
+    try { Restore-Game } catch { $failed = 1; Write-Host "Could not put the game files back. Close the game and run this again. $_" }
 }
 
 $log = $env:GTX16_LOG
@@ -159,6 +162,7 @@ if (Test-Path -LiteralPath $log) {
     Select-String -LiteralPath $log -Pattern 'GPU:', 'faked', 'rewritten', 'not read', 'not built', 'not kept', 'scene', 'LOST', 'FAILED', 'memory:', 'crumb', 'rays \(' |
         Select-Object -Last 60 | ForEach-Object { $_.Line }
 } else {
+    $failed = 1
     Write-Host 'The layer was NOT loaded.'
 }
 "game: $(Split-Path -Leaf $game)`r`noptions: $options`r`nrays miss: $miss`r`nrays hit: $($mode -eq 'HIT')`r`nlow: $low" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
@@ -188,4 +192,11 @@ Get-ChildItem -Path $places -File -ErrorAction SilentlyContinue |
     }
 Compress-Archive -Path (Join-Path $logs '*') -DestinationPath $zip -Force
 Write-Host "Logs are in: $zip"
-exit 0
+# Errors: a lost graphics card, a note from Windows about the driver or the game, files not put back.
+$crashed = Join-Path $logs 'windows_app_errors.txt'
+if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -CaseSensitive -Pattern 'LOST' -Quiet)) { $failed = 1 }
+if ($events -ne 'no graphics driver events') { $failed = 1 }
+if ((Test-Path -LiteralPath $crashed) -and (Get-Item -LiteralPath $crashed).Length -gt 0) { $failed = 1 }
+foreach ($n in $dlls) { if (Test-Path -LiteralPath (Join-Path $dir "$n.gtx16_backup")) { $failed = 1 } }
+if ($failed) { Write-Host 'Something went wrong. This window stays open.' }
+exit $failed
