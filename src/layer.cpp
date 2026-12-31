@@ -4,6 +4,12 @@
 
 #include "capture.h"
 #include "crumbs.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "driver_rt.h"
 #include "rayquery.h"
 
@@ -765,6 +771,20 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     }
 
     const bool driver = fake && triangle_mode() && drv_features(changed);
+    if (fake) {
+        // Says which layer file runs and why, so a wrong one is easy to spot.
+        auto set = [](const char *name) { const char *v = std::getenv(name); return v ? v : "not set"; };
+        char file[512] = "unknown";
+#ifdef _WIN32
+        HMODULE self = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&ray_query_traits), &self))
+            GetModuleFileNameA(self, file, sizeof(file));
+#endif
+        logf("layer file: %s", file);
+        logf("NVIDIA ray tracing wanted: %s (GTX16_DRIVER_RT %s, GTX16_SKIP_DRIVER %s, GTX16_NO_OWN_SCENE %s)",
+             driver ? "yes" : "no", set("GTX16_DRIVER_RT"), set("GTX16_SKIP_DRIVER"), set("GTX16_NO_OWN_SCENE"));
+    }
     VkResult result = create(gpu, &changed, alloc, out);
     if (flag) *flag = old;
     if (before) before->pNext = removed;  // give the program its list back
