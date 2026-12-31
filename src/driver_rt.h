@@ -18,7 +18,9 @@ void drv_device(VkDevice device, VkPhysicalDevice gpu, PFN_vkGetDeviceProcAddr g
 uint64_t drv_heap_slot(VkDevice device);
 void drv_destroy(VkDevice device);
 bool drv_on(VkDevice device);
-// Makes the ray tracing version of a compute pipeline. code: already made by make_raygen.
+// Makes the ray tracing version of a compute pipeline, in the background: until it is ready
+// the compute pipeline runs as it is. GTX16_DRIVER_WAIT=1: before returning instead.
+// code: already made by make_raygen.
 void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCreateInfo &info,
                   const std::vector<uint32_t> &code, const uint32_t size[3]);
 PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunction below);

@@ -1,10 +1,16 @@
 #include "driver_rt.h"
 #include "rt_spv.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -41,6 +47,24 @@ struct Bound {
     VkPipeline compute = VK_NULL_HANDLE, rays = VK_NULL_HANDLE;
     std::vector<char> data;  // the program's push data
 };
+// What is needed to make one ray tracing version later: after vkCreateComputePipelines returns,
+// the program may free everything its pointers led to, so own() copies it.
+struct Job {
+    VkPipeline compute = VK_NULL_HANDLE;
+    uint64_t id = 0;  // handles get reused: says if this is still the same pipeline
+    std::vector<uint32_t> code;
+    uint32_t size[3] = {};
+    VkPipelineShaderStageCreateInfo stage{};
+    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping{};
+    bool mapped = false;
+    std::string name;
+    VkSpecializationInfo special{};
+    std::vector<VkSpecializationMapEntry> entries;
+    std::vector<char> values;
+    std::vector<VkDescriptorSetAndBindingMappingEXT> mappings;
+    std::deque<VkSamplerCreateInfo> samplers;
+};
+
 struct Device {
     VkDevice handle = VK_NULL_HANDLE;
     DriverLog log = nullptr;
@@ -74,10 +98,21 @@ struct Device {
     std::unordered_map<VkCommandBuffer, Bound> bound;
     std::unordered_set<VkBuffer> addressable;
     unsigned made = 0, failed = 0;
+    // Making them in the background.
+    std::deque<std::unique_ptr<Job>> queue;
+    std::unordered_map<VkPipeline, uint64_t> pending;  // not ready yet: the job's id
+    uint64_t jobs = 0;
+    unsigned workers = 0;
+    bool stopping = false;
+    std::chrono::steady_clock::time_point since;  // when the first worker started
+    unsigned long long early = 0;  // dispatches that did not wait for their version
     unsigned long long direct = 0, from_buffer = 0, kept = 0;
 };
 
+const unsigned kWorkers = 2;  // leaves most of the processor to the program
+
 std::mutex g_lock;  // protects everything below
+std::condition_variable g_idle;  // a worker ended
 std::unordered_map<void *, Device> g_devices;
 
 void *key(const void *handle) { return *static_cast<void *const *>(handle); }
@@ -140,7 +175,9 @@ const Traced *wanted(Device &d, VkCommandBuffer cmd) {
     const auto bound = d.bound.find(cmd);
     if (bound == d.bound.end()) return nullptr;
     const auto found = d.traced.find(bound->second.compute);
-    return found == d.traced.end() ? nullptr : &found->second;
+    if (found != d.traced.end()) return &found->second;
+    if (d.pending.count(bound->second.compute)) d.early++;
+    return nullptr;
 }
 
 // indirect = 0: trace x * y * z groups. Otherwise the group counts are at that address.
@@ -346,6 +383,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline,
     {
         std::lock_guard<std::mutex> guard(g_lock);
         Device &d = *find(device);
+        d.pending.erase(pipeline);  // a version still being made is thrown away
         const auto found = d.traced.find(pipeline);
         if (found != d.traced.end()) {
             d.DestroyPipeline(device, found->second.pipeline, nullptr);
@@ -355,6 +393,170 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline,
         next = d.destroy_pipeline;
     }
     next(device, pipeline, alloc);
+}
+
+// Where a mapping's sampler pointer is, or null if this kind has none. False: unknown kind.
+bool sampler_of(VkDescriptorSetAndBindingMappingEXT &m, const VkSamplerCreateInfo **&out) {
+    out = nullptr;
+    switch (m.source) {
+    case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT:
+        out = &m.sourceData.constantOffset.pEmbeddedSampler;
+        return true;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT:
+        out = &m.sourceData.pushIndex.pEmbeddedSampler;
+        return true;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT:
+        out = &m.sourceData.indirectIndex.pEmbeddedSampler;
+        return true;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_ARRAY_EXT:
+        out = &m.sourceData.indirectIndexArray.pEmbeddedSampler;
+        return true;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
+        out = &m.sourceData.shaderRecordIndex.pEmbeddedSampler;
+        return true;
+    case VK_DESCRIPTOR_MAPPING_SOURCE_RESOURCE_HEAP_DATA_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_DATA_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_INDIRECT_ADDRESS_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_DATA_EXT:
+    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Copies all the job points to. False, with the job unchanged: there is something we do not
+// know how to copy, so it has to be made while the program's pointers are still good.
+bool own(Job &job) {
+    std::vector<VkDescriptorSetAndBindingMappingEXT> mappings;
+    if (job.mapped)
+        mappings.assign(job.mapping.pMappings, job.mapping.pMappings + job.mapping.mappingCount);
+    for (auto &m : mappings) {
+        const VkSamplerCreateInfo **sampler;
+        if (m.pNext || !sampler_of(m, sampler) || (sampler && *sampler && (*sampler)->pNext)) return false;
+    }
+    job.mappings = std::move(mappings);
+    for (auto &m : job.mappings) {
+        const VkSamplerCreateInfo **sampler;
+        sampler_of(m, sampler);
+        if (sampler && *sampler) {
+            job.samplers.push_back(**sampler);
+            *sampler = &job.samplers.back();
+        }
+    }
+    if (job.mapped) job.mapping.pMappings = job.mappings.data();
+    job.name = job.stage.pName;
+    job.stage.pName = job.name.c_str();
+    if (const VkSpecializationInfo *given = job.stage.pSpecializationInfo) {
+        job.entries.assign(given->pMapEntries, given->pMapEntries + given->mapEntryCount);
+        const char *values = static_cast<const char *>(given->pData);
+        job.values.assign(values, values + given->dataSize);
+        job.special = {given->mapEntryCount, job.entries.data(), job.values.size(), job.values.data()};
+        job.stage.pSpecializationInfo = &job.special;
+    }
+    return true;
+}
+
+// Makes one ray tracing version. Call without g_lock: the driver can take seconds.
+void build(Device &d, Job &job) {
+    const VkDevice device = d.handle;
+    Traced t;
+    std::memcpy(t.size, job.size, sizeof(t.size));
+    bool ok = false;
+    unsigned char handles[3 * 32];
+    void *data = nullptr;
+    VkShaderModule raygen = make_module(d, job.code.data(), job.code.size() * 4);
+    if (raygen) {
+        VkPipelineShaderStageCreateInfo stages[4];
+        stages[0] = job.stage;
+        stages[0].module = raygen;
+        stages[0].pNext = job.mapped ? &job.mapping : nullptr;
+        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[1].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
+        stages[1].module = d.miss;
+        stages[1].pName = "main";
+        stages[2] = stages[1];
+        stages[2].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+        stages[2].module = d.hit;
+        stages[3] = stages[1];
+        stages[3].stage = VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+        stages[3].module = d.seen;
+        VkRayTracingShaderGroupCreateInfoKHR groups[3];
+        for (uint32_t k = 0; k < 3; k++) {
+            groups[k] = {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+            groups[k].type = k < 2 ? VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+                                   : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+            groups[k].generalShader = k < 2 ? k : VK_SHADER_UNUSED_KHR;
+            groups[k].closestHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : k;
+            groups[k].anyHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : 3;
+            groups[k].intersectionShader = VK_SHADER_UNUSED_KHR;
+        }
+        VkPipelineCreateFlags2CreateInfo flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+        flags.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+        VkRayTracingPipelineCreateInfoKHR create{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, &flags};
+        create.stageCount = 4;
+        create.groupCount = 3;
+        create.pStages = stages;
+        create.pGroups = groups;
+        create.maxPipelineRayRecursionDepth = 1;
+        ok = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &create, nullptr,
+                                            &t.pipeline) == VK_SUCCESS &&
+             d.GetRayTracingShaderGroupHandlesKHR(device, t.pipeline, 0, 3, sizeof(handles), handles) == VK_SUCCESS &&
+             make_buffer(d, 2 * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true, t.records, &data);
+        d.DestroyShaderModule(device, raygen, nullptr);
+    }
+
+    std::lock_guard<std::mutex> guard(g_lock);
+    const auto waiting = d.pending.find(job.compute);
+    // The program destroyed the pipeline meanwhile, or the device is going away.
+    const bool gone = d.stopping || waiting == d.pending.end() || waiting->second != job.id;
+    if (!gone) d.pending.erase(waiting);
+    if (ok && !gone) {
+        std::memcpy(data, handles, 32);
+        std::memcpy((char *)data + kRecordSize, handles + 32, 32);
+        const std::string hit((const char *)handles + 64, 32);
+        Buffer &table = d.tables[hit];
+        if (!table.address) {
+            void *records = nullptr;
+            ok = make_buffer(d, VkDeviceSize(kRecords) * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR,
+                             true, table, &records);
+            for (uint32_t k = 0; ok && k < kRecords; k++) {
+                char *record = (char *)records + size_t(k) * kRecordSize;
+                std::memcpy(record, hit.data(), 32);
+                std::memcpy(record + 32, &k, 4);
+            }
+        }
+        t.hits = table.address;
+    }
+    if (!ok || gone) {
+        if (t.pipeline) d.DestroyPipeline(device, t.pipeline, nullptr);
+        free_buffer(d, t.records);
+        if (!ok && !gone) {
+            d.failed++;
+            d.log("driver ray tracing: a pipeline FAILED, it keeps our search (%u so far)", d.failed);
+        }
+        return;
+    }
+    d.traced[job.compute] = t;
+    if (++d.made <= 5 || d.made % 20 == 0) d.log("driver ray tracing: %u pipelines made", d.made);
+}
+
+void work(Device &d) {
+    std::unique_lock<std::mutex> lock(g_lock);
+    while (!d.stopping && !d.queue.empty()) {
+        const std::unique_ptr<Job> job = std::move(d.queue.front());
+        d.queue.pop_front();
+        const auto waiting = d.pending.find(job->compute);
+        if (waiting == d.pending.end() || waiting->second != job->id) continue;  // destroyed
+        lock.unlock();
+        build(d, *job);
+        lock.lock();
+    }
+    if (--d.workers == 0 && !d.stopping)
+        d.log("driver ray tracing: background done, %u pipelines ready after %.1f s, %llu dispatches did not wait",
+              d.made, std::chrono::duration<double>(std::chrono::steady_clock::now() - d.since).count(), d.early);
+    g_idle.notify_all();
 }
 }  // namespace
 
@@ -422,9 +624,12 @@ uint64_t drv_heap_slot(VkDevice device) {
 }
 
 void drv_destroy(VkDevice device) {
-    std::lock_guard<std::mutex> guard(g_lock);
+    std::unique_lock<std::mutex> lock(g_lock);
     Device *d = find(device);
     if (!d) return;
+    d->stopping = true;
+    d->queue.clear();
+    g_idle.wait(lock, [d] { return !d->workers; });
     for (auto &t : d->traced) {
         d->DestroyPipeline(device, t.second.pipeline, nullptr);
         free_buffer(*d, t.second.records);
@@ -446,97 +651,51 @@ bool drv_on(VkDevice device) {
 
 void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCreateInfo &info,
                   const std::vector<uint32_t> &code, const uint32_t size[3]) {
-    std::lock_guard<std::mutex> guard(g_lock);
-    Device *d = find(device);
-    if (!d) return;
     // Only pipelines that use the descriptor heap: push data and heaps then work for both.
     bool heap = false;
     for (auto *s = (const VkBaseInStructure *)info.pNext; s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO)
             heap = ((const VkPipelineCreateFlags2CreateInfo *)s)->flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
-    if (!heap) {
-        d->log("driver ray tracing: a pipeline without the descriptor heap keeps our search");
-        return;
-    }
-    VkShaderModule raygen = make_module(*d, code.data(), code.size() * 4);
-    if (!raygen) return;
-    VkPipelineShaderStageCreateInfo stages[4];
-    stages[0] = info.stage;
-    stages[0].stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-    stages[0].module = raygen;
-    stages[0].flags = 0;
+
+    auto job = std::make_unique<Job>();
+    job->compute = compute;
+    job->code = code;
+    std::memcpy(job->size, size, sizeof(job->size));
+    job->stage = info.stage;
+    job->stage.stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+    job->stage.flags = 0;
     // Keep only where the bindings come from: a ray generation shader has no group size.
-    VkShaderDescriptorSetAndBindingMappingInfoEXT mapping;
-    stages[0].pNext = nullptr;
     for (auto *s = (const VkBaseInStructure *)info.stage.pNext; s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) {
-            mapping = *(const VkShaderDescriptorSetAndBindingMappingInfoEXT *)s;
-            mapping.pNext = nullptr;
-            stages[0].pNext = &mapping;
+            job->mapping = *(const VkShaderDescriptorSetAndBindingMappingInfoEXT *)s;
+            job->mapping.pNext = nullptr;
+            job->mapped = true;
         }
-    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    stages[1].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
-    stages[1].module = d->miss;
-    stages[1].pName = "main";
-    stages[2] = stages[1];
-    stages[2].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
-    stages[2].module = d->hit;
-    stages[3] = stages[1];
-    stages[3].stage = VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
-    stages[3].module = d->seen;
-    VkRayTracingShaderGroupCreateInfoKHR groups[3];
-    for (uint32_t k = 0; k < 3; k++) {
-        groups[k] = {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
-        groups[k].type = k < 2 ? VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
-                               : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
-        groups[k].generalShader = k < 2 ? k : VK_SHADER_UNUSED_KHR;
-        groups[k].closestHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : k;
-        groups[k].anyHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : 3;
-        groups[k].intersectionShader = VK_SHADER_UNUSED_KHR;
-    }
-    VkPipelineCreateFlags2CreateInfo flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
-    flags.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
-    VkRayTracingPipelineCreateInfoKHR create{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, &flags};
-    create.stageCount = 4;
-    create.groupCount = 3;
-    create.pStages = stages;
-    create.pGroups = groups;
-    create.maxPipelineRayRecursionDepth = 1;
-    Traced t;
-    std::memcpy(t.size, size, sizeof(t.size));
-    unsigned char handles[3 * 32];
-    void *data = nullptr;
-    bool ok = d->CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &create, nullptr,
-                                              &t.pipeline) == VK_SUCCESS &&
-              d->GetRayTracingShaderGroupHandlesKHR(device, t.pipeline, 0, 3, sizeof(handles), handles) == VK_SUCCESS &&
-              make_buffer(*d, 2 * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true, t.records, &data);
-    d->DestroyShaderModule(device, raygen, nullptr);
-    if (ok) {
-        std::memcpy(data, handles, 32);
-        std::memcpy((char *)data + kRecordSize, handles + 32, 32);
-        const std::string hit((const char *)handles + 64, 32);
-        Buffer &table = d->tables[hit];
-        if (!table.address) {
-            void *records = nullptr;
-            ok = make_buffer(*d, VkDeviceSize(kRecords) * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR,
-                             true, table, &records);
-            for (uint32_t k = 0; ok && k < kRecords; k++) {
-                char *record = (char *)records + size_t(k) * kRecordSize;
-                std::memcpy(record, hit.data(), 32);
-                std::memcpy(record + 32, &k, 4);
+
+    const char *wait = std::getenv("GTX16_DRIVER_WAIT");  // 1: the program waits, as before
+    const bool later = !(wait && *wait == '1') && own(*job);
+    Device *d;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        d = find(device);
+        if (!d) return;
+        if (!heap) {
+            d->log("driver ray tracing: a pipeline without the descriptor heap keeps our search");
+            return;
+        }
+        job->id = ++d->jobs;
+        d->pending[compute] = job->id;
+        if (later) {
+            d->queue.push_back(std::move(job));
+            if (d->workers < kWorkers) {
+                if (!d->workers) d->since = std::chrono::steady_clock::now();
+                d->workers++;
+                std::thread(work, std::ref(*d)).detach();
             }
+            return;
         }
-        t.hits = table.address;
     }
-    if (!ok) {
-        d->failed++;
-        d->log("driver ray tracing: a pipeline FAILED, it keeps our search (%u so far)", d->failed);
-        if (t.pipeline) d->DestroyPipeline(device, t.pipeline, nullptr);
-        free_buffer(*d, t.records);
-        return;
-    }
-    d->traced[compute] = t;
-    if (++d->made <= 5 || d->made % 20 == 0) d->log("driver ray tracing: %u pipelines made", d->made);
+    build(*d, *job);
 }
 
 PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunction below) {
@@ -573,6 +732,8 @@ void drv_report() {
         if (!d.direct && !d.from_buffer && !d.kept) continue;
         d.log("driver ray tracing: %llu direct and %llu indirect dispatches traced, %llu indirect ones could not be",
               d.direct, d.from_buffer, d.kept);
+        if (!d.pending.empty())
+            d.log("driver ray tracing: %zu pipelines still being made", d.pending.size());
         d.direct = d.from_buffer = d.kept = 0;
     }
 }
