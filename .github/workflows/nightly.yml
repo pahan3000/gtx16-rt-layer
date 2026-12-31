@@ -1,0 +1,38 @@
+# Publishes the newest build as the "nightly" pre-release, once a day if there is something new.
+name: nightly
+on:
+  schedule:
+    - cron: '17 0 * * *'  # 00:17 UTC
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency: nightly
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Publish
+        run: |
+          old=$(gh api "repos/$GH_REPO/git/ref/tags/nightly" --jq .object.sha 2>/dev/null) || old=
+          has=$(gh release view nightly --json assets --jq '.assets | length' 2>/dev/null) || has=0
+          if [ "$old" = "$GITHUB_SHA" ] && [ "$has" != 0 ]; then
+            echo "Nothing new since the last nightly."
+            exit 0
+          fi
+          run=$(gh run list --workflow build.yml --commit "$GITHUB_SHA" --status success --limit 1 \
+                --json databaseId --jq '.[0].databaseId')
+          if [ -z "$run" ]; then
+            echo "::error::The newest commit has no green build."
+            exit 1
+          fi
+          gh run download "$run" -n gtx16-windows -D files
+          zip="gtx16-rt-layer-nightly-$(date -u +%Y%m%d)-${GITHUB_SHA::7}.zip"
+          (cd files && zip -qr "../$zip" .)
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly "$zip" --target "$GITHUB_SHA" --prerelease \
+            --title "Nightly $(date -u +%Y-%m-%d) (${GITHUB_SHA::7})" \
+            --notes "Automatic build of the newest code. Nobody has tested it: expect bugs and crashes. Unzip into a new folder and use run_game.bat. It does not bypass anti-cheat. Do not use it online."
