@@ -29,7 +29,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 - Gears of War: E-Day runs into gameplay on a GTX 1660 Ti 6 GB laptop (about 43 FPS average in one test).
 - The first launch is slow while shaders build. Saving them for later launches is not confirmed yet.
 - Some ray traced lighting may be missing or look wrong.
-- It does not bypass anti-cheat. Do not use it online.
+- Offline mode only.
 
 
 While the game runs, `d3d12.dll`, `d3d12core.dll` (vkd3d-proton) and `dxgi.dll` (DXVK) are put next to its `.exe`.
