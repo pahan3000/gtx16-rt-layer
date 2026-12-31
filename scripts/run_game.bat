@@ -95,6 +95,8 @@ $miss = $mode -eq 'MISS'
 $env:GTX16_HIT = if ($mode -eq 'HIT') { '1' } else { '0' }
 $env:GTX16_TRIANGLE = if ($miss) { '0' } else { '1' }
 $env:GTX16_NO_OWN_SCENE = if ($mode -eq 'LOW') { '1' } else { '0' }
+# MISS and HIT change the answers of our own search only, so NVIDIA's is off for them.
+$env:GTX16_DRIVER_RT = if ($mode -eq 'HIT' -or $mode -eq 'MISS') { '0' } else { '1' }
 $env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # DXVK shows NVIDIA cards as AMD by default, and games then pick shaders this card cannot run.
 # Also with Easy Anti-Cheat: it only changes the card name that DXVK reports.
