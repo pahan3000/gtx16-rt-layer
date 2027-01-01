@@ -147,7 +147,7 @@ struct Capture {
     VkDeviceMemory count_memory = VK_NULL_HANDLE;
     uint64_t count_address = 0;
     const volatile uint32_t *counts = nullptr;
-    uint32_t counted[5] = {};  // as last reported
+    uint32_t counted[7] = {};  // as last reported
 };
 
 namespace {
@@ -958,8 +958,8 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
 void capture_report(Capture *c) {
     if (!c || !c->counts) return;
     std::lock_guard<std::mutex> guard(c->lock);
-    uint32_t n[5];
-    for (int i = 0; i < 5; i++) {
+    uint32_t n[7];
+    for (int i = 0; i < 7; i++) {
         const uint32_t now = c->counts[i];
         n[i] = now - c->counted[i];
         c->counted[i] = now;
@@ -968,6 +968,8 @@ void capture_report(Capture *c) {
            "objects placed per scene: %u %u %u %u",
            n[0], n[1], n[2], n[3], n[4], c->scenes[0].placed, c->scenes[1].placed,
            c->scenes[2].placed, c->scenes[3].placed);
+    if (n[0])
+        c->log("work per ray: %.1f boxes, %.1f triangles", double(n[5]) / n[0], double(n[6]) / n[0]);
 }
 
 void capture_destroy(Capture *c) {

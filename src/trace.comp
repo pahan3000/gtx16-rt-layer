@@ -26,7 +26,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sc
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Table { uvec4 v[]; };
 const uint kTable = 1u + 1572864u * 6u + 65536u * 6u, kScenes = 4u;
 // Ray counters (src/capture.cpp): rays, hits, rays on an empty scene, rays on a guessed scene,
-// hits in a guessed scene. Only about 1 ray in 64 is counted, to keep it fast.
+// hits in a guessed scene, boxes checked, triangles checked. Only about 1 ray in 64 is counted, to keep it fast.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts { uint v[]; };
 // Safety limits. The program may rebuild a scene while the card is still tracing it, so the
 // tree can be half written. A search that never ends, or reads outside the buffer, loses the
@@ -84,6 +84,8 @@ void gtx16_count(Query q, bool empty) {
     Counts counts = Counts(where);
     bool hit = q.committed.hit.w != 0.0;
     atomicAdd(counts.v[0], 1u);
+    atomicAdd(counts.v[5], q.walk.w & 0xffffu);
+    atomicAdd(counts.v[6], q.walk.w >> 16u);
     if (hit) atomicAdd(counts.v[1], 1u);
     if (empty) atomicAdd(counts.v[2], 1u);
     if (q.from.z == 0u) {
@@ -127,6 +129,7 @@ bool gtx16_proceed(inout Query q) {
     uint nodes = min(uint(scene.v[0].x), kMaxNodes);
     uint steps = 0u;  // nodes looked at in this call
     uint flags = q.info.x;
+    uint tested = 0u;  // triangles looked at in this call
     if (q.info.w != 0u || (flags & 0x100u) != 0u) return false;
     if (q.info.z != 0u) {  // HIT test: every ray hits something solid, very close
         Hit made;
@@ -161,6 +164,7 @@ bool gtx16_proceed(inout Query q) {
     while (true) {
         while (next < end) {  // the triangles of the leaf
             uint c = corners + next++ * 4u;
+            tested++;
             vec3 a = scene.v[c].xyz;
             vec3 e1 = scene.v[c + 1u].xyz - a;
             vec3 e2 = scene.v[c + 2u].xyz - a;
@@ -233,7 +237,9 @@ bool gtx16_proceed(inout Query q) {
         next = first;
         end = first + count;
     }
-    q.walk = uvec4(top, next, end, 0u);
+    // Work done so far, for the counters: boxes in the low half, triangles in the high half.
+    uint work = min((q.walk.w & 0xffffu) + steps, 0xffffu) | (min((q.walk.w >> 16u) + tested, 0xffffu) << 16u);
+    q.walk = uvec4(top, next, end, work);
     if (hit != 0u) q.committed = gtx16_hit(where, hit, best, side, 1.0);
     if (!seen) {
         q.info.w = 1u;
