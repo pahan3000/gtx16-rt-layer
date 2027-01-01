@@ -28,6 +28,7 @@ add_library(gtx16_layer SHARED src/layer.cpp src/rayquery.cpp src/capture.cpp sr
 target_link_libraries(gtx16_layer PRIVATE Vulkan::Headers)
 if(WIN32)
     target_sources(gtx16_layer PRIVATE src/gtx16_layer.def)
+    target_link_libraries(gtx16_layer PRIVATE psapi)
 endif()
 
 add_executable(gtx16_test src/test.cpp)

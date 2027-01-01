@@ -19,6 +19,10 @@ out whether a picture bug comes from the ray tracing.
 
 Two short beeps (once per start) mean the game uses more video memory than Windows allows.
 
+With a VRAM limit set (`GTX16_VRAM_MB`), a game that goes over it is now told a smaller budget
+(never below two thirds of it) until it comes back under. A game may still ignore it.
+The log shows both numbers: the real Windows budget and what the game was told.
+
 ## Stages
 
 1. A layer that only logs, and a small test program.

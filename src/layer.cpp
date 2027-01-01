@@ -9,10 +9,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
 #include "driver_rt.h"
 #include "stages.h"
 #include "stable.h"
+#include "vram.h"
 #include "rayquery.h"
 
 #include <atomic>
@@ -173,6 +175,8 @@ void count_rewrite(VkDevice device) {
     if (n <= 20 || n % 100 == 0) logf("ray query shader rewritten (%u so far)", n);
 }
 
+std::atomic<unsigned> g_told_mb{0};  // 0: the program has not asked through a limited query
+
 // How much graphics card memory the program uses, and how much Windows lets it have.
 void log_memory(const DeviceData &data) {
     if (!data.memory2) return;
@@ -184,8 +188,14 @@ void log_memory(const DeviceData &data) {
     const auto &m = memory.memoryProperties;
     for (uint32_t i = 0; i < m.memoryHeapCount; i++)
         if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-            logf("memory: heap %u uses %u MB, budget %u MB", i, (unsigned)(budget.heapUsage[i] >> 20),
+            logf("memory: heap %u uses %u MB, Windows budget %u MB", i, (unsigned)(budget.heapUsage[i] >> 20),
                  (unsigned)(budget.heapBudget[i] >> 20));
+    if (const unsigned told = g_told_mb) logf("memory: the game was last told a budget of %u MB", told);
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX own{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own))
+        logf("memory: the game's RAM + page file use is %u MB", (unsigned)(own.PrivateUsage >> 20));
+#endif
 }
 
 // Called once a second. Says so once, with two short beeps, when the program has used more
@@ -1239,7 +1249,22 @@ VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice g
     for (auto *s = (VkBaseOutStructure *)out->pNext; s; s = s->pNext) {
         if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
         auto *budget = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)s;
-        VkDeviceSize left = (VkDeviceSize)mb << 20;  // shared by all the card's own heaps
+        VkDeviceSize usage = 0, windows = 0;
+        for (uint32_t i = 0; i < out->memoryProperties.memoryHeapCount; i++) {
+            if (!(out->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            usage += budget->heapUsage[i];
+            windows += budget->heapBudget[i];
+        }
+        static std::mutex lock;
+        static VramAsk ask;
+        static const auto start = std::chrono::steady_clock::now();
+        VkDeviceSize left;  // shared by all the card's own heaps
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            left = ask.told((uint64_t)mb << 20, windows, usage,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        }
+        g_told_mb = (unsigned)(left >> 20);
         for (uint32_t i = 0; i < out->memoryProperties.memoryHeapCount; i++) {
             if (!(out->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
             if (budget->heapBudget[i] > left) budget->heapBudget[i] = left;
