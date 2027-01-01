@@ -515,11 +515,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     // Made now: the code below is the program's own only until the stages are changed.
     std::vector<std::vector<uint32_t>> trial(count);
     std::vector<bool> tried(count);
+    std::vector<uint32_t> group(count * 3);
     if (data.try_rays && data.scene)
         for (uint32_t i = 0; i < count; i++) {
-            uint32_t group[3];
             tried[i] = traits[i] != 0;
-            if (tried[i] && !raygen_code(device, data.scene, infos[i].stage, trial[i], group)) trial[i].clear();
+            if (tried[i] && !raygen_code(device, data.scene, infos[i].stage, trial[i], &group[i * 3])) trial[i].clear();
         }
     InlineShaders shaders;
     if (data.fake)
@@ -529,7 +529,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     for (uint32_t i = 0; result >= 0 && i < count; i++)
         if (out[i] && !raygen[i].empty()) drv_pipeline(device, out[i], infos[i], raygen[i], &sizes[i * 3]);
     for (uint32_t i = 0; result >= 0 && i < count; i++)
-        if (tried[i]) stages_try_raygen(device, data.gdpa, cache, infos[i], trial[i], logf);
+        if (out[i] && tried[i]) stages_raygen(device, out[i], cache, infos[i], trial[i], &group[i * 3]);
     check_pipeline(device, data, result, "compute");
     return result;
 }
@@ -859,7 +859,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     logf("vkCreateDevice result: %d", (int)result);
     if (result != VK_SUCCESS) return result;
 
-    if (turned_on) stages_device(*out, logf);
+    if (turned_on && inst.memory) {
+        VkPhysicalDeviceMemoryProperties memory;
+        inst.memory(gpu, &memory);
+        stages_device(*out, gdpa, memory, logf);
+    }
 
     DeviceData data{};
     data.gdpa = gdpa;
