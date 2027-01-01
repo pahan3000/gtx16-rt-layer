@@ -7,11 +7,13 @@ if errorlevel 1 pause
 exit /b
 #PSSTART
 # Starts one DirectX 12 game through vkd3d-proton and our layer, then puts the game folder back.
+# run_vulkan.bat uses it too: a Vulkan game needs only the layer, so no DLLs are put next to it.
 $here = Split-Path -Parent $env:SELF
 function Stop-Run($why) { Write-Host "STOPPED: $why"; exit 1 }
+$vulkan = $env:GTX16_VULKAN -eq '1'
 $dlls = 'd3d12.dll', 'd3d12core.dll', 'dxgi.dll'
 foreach ($n in $dlls) {
-    if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $here 'dx12') $n))) { Stop-Run "dx12\$n is missing. Run this from the 'out' folder." }
+    if (-not $vulkan -and -not (Test-Path -LiteralPath (Join-Path (Join-Path $here 'dx12') $n))) { Stop-Run "dx12\$n is missing. Run this from the 'out' folder." }
 }
 
 $game = $env:GTX16_GAME
@@ -85,7 +87,8 @@ Get-ChildItem -LiteralPath $logs | Remove-Item -Recurse -Force
 $zip = Join-Path $here 'logs.zip'
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 
-$options = Read-Host 'Extra start options, for example -dx12 (or just press Enter)'
+$example = if ($vulkan) { '-vulkan' } else { '-dx12' }
+$options = Read-Host "Extra start options, for example $example (or just press Enter)"
 
 $env:VK_ADD_LAYER_PATH = $here
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
@@ -123,6 +126,7 @@ $began = Get-Date
 try {
     Restore-Game
     foreach ($n in $dlls) {
+        if ($vulkan) { break }
         $file = Join-Path $dir $n
         if (Test-Path -LiteralPath $file) { Move-Item -LiteralPath $file -Destination "$file.gtx16_backup" -ErrorAction Stop }
         else { Set-Content -LiteralPath "$file.gtx16_added" -Value 'added by run_game.bat' -ErrorAction Stop }
@@ -168,7 +172,7 @@ if (Test-Path -LiteralPath $log) {
     $failed = 1
     Write-Host 'The layer was NOT loaded.'
 }
-"game: $(Split-Path -Leaf $game)`r`noptions: $options`r`nrays miss: $miss`r`nrays hit: $($mode -eq 'HIT')`r`nlow: $low" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
+"game: $(Split-Path -Leaf $game)`r`nvulkan: $vulkan`r`noptions: $options`r`nrays miss: $miss`r`nrays hit: $($mode -eq 'HIT')`r`nlow: $low" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
 # What Windows noted about the graphics driver during this run.
 $events = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $began } -ErrorAction SilentlyContinue |
     Where-Object { $_.ProviderName -match '^(nvlddmkm|Display)$' } |

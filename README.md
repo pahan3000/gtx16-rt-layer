@@ -35,6 +35,12 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 While the game runs, `d3d12.dll`, `d3d12core.dll` (vkd3d-proton) and `dxgi.dll` (DXVK) are put next to its `.exe`.
 They are removed afterwards. If the window was closed early, run it again.
 
+## Vulkan games
+
+Double-click **run_vulkan.bat** and pick the game's `.exe`. It starts the game with
+the layer only: no files are put into the game folder. For DirectX 12 games use
+**run_game.bat**.
+
 ## Build on your own PC (Windows)
 
 Needs Git and the Visual Studio C++ build tools (`build.bat` shows the install
