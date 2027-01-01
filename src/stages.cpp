@@ -1,5 +1,8 @@
 #include "stages.h"
+#include "rt_spv.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -165,4 +168,70 @@ PFN_vkVoidFunction stages_hook(VkDevice device, const char *name, PFN_vkVoidFunc
     HOOK("vkCmdPipelineBarrier2KHR", barrier2_khr, CmdPipelineBarrier2KHR)
 #undef HOOK
     return next;
+}
+
+void stages_try_raygen(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, VkPipelineCache cache,
+                       const VkComputePipelineCreateInfo &info, const std::vector<uint32_t> &code,
+                       StagesLog log) {
+    static std::atomic<unsigned> made{0}, failed{0};
+    if (code.empty()) {
+        log("NVIDIA version of a ray shader: could NOT be converted (%u failed so far)", ++failed);
+        return;
+    }
+#define LOAD(n) auto n = reinterpret_cast<PFN_vk##n>(gdpa(device, "vk" #n))
+    LOAD(CreateShaderModule);
+    LOAD(DestroyShaderModule);
+    LOAD(CreateRayTracingPipelinesKHR);
+    LOAD(DestroyPipeline);
+#undef LOAD
+    if (!CreateShaderModule || !DestroyShaderModule || !CreateRayTracingPipelinesKHR || !DestroyPipeline)
+        return;
+    // Ray generation (the game's shader), miss, closest hit, any hit.
+    const uint32_t *words[4] = {code.data(), kMissSpv, kHitSpv, kSeenSpv};
+    const size_t bytes[4] = {code.size() * 4, sizeof(kMissSpv), sizeof(kHitSpv), sizeof(kSeenSpv)};
+    const VkShaderStageFlagBits kinds[4] = {VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR,
+                                            VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+                                            VK_SHADER_STAGE_ANY_HIT_BIT_KHR};
+    VkPipelineShaderStageCreateInfo stages[4]{};
+    bool ok = true;
+    for (int i = 0; i < 4; i++) {
+        VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module.codeSize = bytes[i];
+        module.pCode = words[i];
+        stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[i].stage = kinds[i];
+        stages[i].pName = i ? "main" : info.stage.pName;
+        ok &= CreateShaderModule(device, &module, nullptr, &stages[i].module) == VK_SUCCESS;
+    }
+    stages[0].pSpecializationInfo = info.stage.pSpecializationInfo;
+    VkRayTracingShaderGroupCreateInfoKHR groups[3];
+    for (uint32_t k = 0; k < 3; k++) {
+        groups[k] = {VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+        groups[k].type = k < 2 ? VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+                               : VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+        groups[k].generalShader = k < 2 ? k : VK_SHADER_UNUSED_KHR;
+        groups[k].closestHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : 2;
+        groups[k].anyHitShader = k < 2 ? VK_SHADER_UNUSED_KHR : 3;
+        groups[k].intersectionShader = VK_SHADER_UNUSED_KHR;
+    }
+    VkRayTracingPipelineCreateInfoKHR create{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+    create.stageCount = 4;
+    create.pStages = stages;
+    create.groupCount = 3;
+    create.pGroups = groups;
+    create.maxPipelineRayRecursionDepth = 1;
+    create.layout = info.layout;  // the game's own
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    const auto start = std::chrono::steady_clock::now();
+    if (ok)
+        result = CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, cache, 1, &create, nullptr, &pipeline);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (result == VK_SUCCESS)
+        log("NVIDIA version of a ray shader: OK in %.1f s (%u OK so far)", seconds, ++made);
+    else
+        log("NVIDIA version of a ray shader: FAILED, result %d (%u failed so far)", (int)result, ++failed);
+    if (pipeline) DestroyPipeline(device, pipeline, nullptr);
+    for (auto &stage : stages)
+        if (stage.module) DestroyShaderModule(device, stage.module, nullptr);
 }

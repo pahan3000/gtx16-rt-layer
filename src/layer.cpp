@@ -88,6 +88,7 @@ struct DeviceData {
     PFN_vkCreateShaderModule create_shader;
     PFN_vkDestroyShaderModule destroy_shader;
     PFN_vkCreateComputePipelines create_compute;
+    bool try_rays = false;  // a native game: build NVIDIA versions of its ray shaders
     PFN_vkCreateGraphicsPipelines create_graphics;
     PFN_vkCreateRayTracingPipelinesKHR create_ray_tracing;
     VkDevice handle = VK_NULL_HANDLE;
@@ -511,6 +512,15 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     if (data.fake && data.scene && drv_on(device))
         for (uint32_t i = 0; i < count; i++)
             if (!raygen_code(device, data.scene, infos[i].stage, raygen[i], &sizes[i * 3])) raygen[i].clear();
+    // Made now: the code below is the program's own only until the stages are changed.
+    std::vector<std::vector<uint32_t>> trial(count);
+    std::vector<bool> tried(count);
+    if (data.try_rays && data.scene)
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t group[3];
+            tried[i] = traits[i] != 0;
+            if (tried[i] && !raygen_code(device, data.scene, infos[i].stage, trial[i], group)) trial[i].clear();
+        }
     InlineShaders shaders;
     if (data.fake)
         for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.own_scene(), infos[i].stage);
@@ -518,6 +528,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i], traits[i]);
     for (uint32_t i = 0; result >= 0 && i < count; i++)
         if (out[i] && !raygen[i].empty()) drv_pipeline(device, out[i], infos[i], raygen[i], &sizes[i * 3]);
+    for (uint32_t i = 0; result >= 0 && i < count; i++)
+        if (tried[i]) stages_try_raygen(device, data.gdpa, cache, infos[i], trial[i], logf);
     check_pipeline(device, data, result, "compute");
     return result;
 }
@@ -861,6 +873,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     data.handle = *out;
     data.fake = fake;
     data.gpu = gpu;
+    data.try_rays = turned_on;
     if (crumbs) crumbs_device(*out, gdpa, logf);
     for (const auto &e : exts)
         if (!std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) data.memory2 = inst.memory2;
