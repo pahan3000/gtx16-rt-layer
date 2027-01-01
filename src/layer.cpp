@@ -11,6 +11,7 @@
 #include <windows.h>
 #endif
 #include "driver_rt.h"
+#include "stages.h"
 #include "stable.h"
 #include "rayquery.h"
 
@@ -799,6 +800,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR pipelines{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
     std::vector<const char *> with_pipelines;
+    bool turned_on = false;
     const char *wish = std::getenv("GTX16_DRIVER_RT");
     if (fake && !driver && triangle_mode() && (!wish || *wish != '0')) {
         bool has = false, structures = false, asked = false, feature = false;
@@ -818,6 +820,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
             pipelines.rayTracingPipeline = VK_TRUE;
             pipelines.pNext = (void *)changed.pNext;
             changed.pNext = &pipelines;
+            turned_on = true;
             logf("ray tracing pipelines: turned on by the layer (not used yet)");
         } else {
             logf("ray tracing pipelines: left as the program asked (card has them: %d)", (int)has);
@@ -843,6 +846,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     if (before) before->pNext = removed;  // give the program its list back
     logf("vkCreateDevice result: %d", (int)result);
     if (result != VK_SUCCESS) return result;
+
+    if (turned_on) stages_device(*out, logf);
 
     DeviceData data{};
     data.gdpa = gdpa;
@@ -924,6 +929,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     log_memory(data);
     stop_watch(data);
     drv_destroy(device);
+    stages_destroy(device);
     capture_destroy(data.capture);
     crumbs_forget_device(device);
     data.destroy(device, alloc);
@@ -1095,7 +1101,9 @@ VKAPI_ATTR uint32_t VKAPI_CALL Gtx16Triangle() { return 1; }
 #define HOOK(name, fn) \
     if (!std::strcmp(wanted, name)) return (PFN_vkVoidFunction)fn
 
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char *wanted) {
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char *wanted);
+
+PFN_vkVoidFunction device_function(VkDevice device, const char *wanted) {
     PFN_vkGetDeviceProcAddr next;
     bool capturing;
     {
@@ -1138,6 +1146,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     if (!std::strcmp(wanted, "vkCreateRayTracingPipelinesKHR"))
         return next(device, wanted) ? (PFN_vkVoidFunction)CreateRayTracingPipelinesKHR : nullptr;
     return next(device, wanted);
+}
+
+// The settings changes go on top of everything else.
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char *wanted) {
+    return stages_hook(device, wanted, device_function(device, wanted));
 }
 
 // VRAM limit (Playnite Overlay's VRAM setting): GTX16_VRAM_MB caps the budget the game is told about.
