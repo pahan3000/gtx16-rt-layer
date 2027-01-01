@@ -574,9 +574,14 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
                                scene.address};
     full_barrier(c, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    // Rays whose scene we cannot tell use the last one. An empty scene must not take its place:
-    // a game can build empty scenes after the real one, and then every ray would miss.
-    if (build.count) c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt, 16, latest);
+    // Rays whose scene we cannot tell use the last big one. An empty or small scene must not take
+    // its place: Quake II RTX builds one for its effects (shots, sparks) with 1 or 2 objects, and
+    // rays searching that one go through the walls and show the sky.
+    uint32_t biggest = build.count;  // among the scenes built lately
+    for (const Scene &other : c.scenes)
+        if (other.of && other.used + 2 * kScenes >= c.scene_builds)
+            biggest = std::max(biggest, other.placed);
+    if (build.count && build.count >= biggest / 4) c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt, 16, latest);
     c.CmdUpdateBuffer(cmd, c.scenes[0].buffer, kTableAt + (1 + slot) * 16, 16, entry);
     full_barrier(c, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT);
