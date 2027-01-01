@@ -15,6 +15,10 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 In the game, **F8** turns ray tracing off (low beep) and on again (high beep). It is for finding
 out whether a picture bug comes from the ray tracing.
 
+## Video memory warning
+
+Two short beeps (once per start) mean the game uses more video memory than Windows allows.
+
 ## Stages
 
 1. A layer that only logs, and a small test program.

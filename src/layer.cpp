@@ -188,6 +188,38 @@ void log_memory(const DeviceData &data) {
                  (unsigned)(budget.heapBudget[i] >> 20));
 }
 
+// Called once a second. Says so once, with two short beeps, when the program has used more
+// video memory than Windows allows for 5 seconds in a row.
+void check_memory_limit(const DeviceData &data) {
+    static int seconds = 0;  // log_speed holds its lock
+    static bool said = false;
+    if (said || !data.memory2) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                             &budget};
+    data.memory2(data.gpu, &memory);
+    const auto &m = memory.memoryProperties;
+    bool over = false;
+    for (uint32_t i = 0; i < m.memoryHeapCount; i++)
+        if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            // Only the large heap: the small one the processor can write to is often over.
+            if (m.memoryHeaps[i].size > (1ull << 30) && budget.heapBudget[i] &&
+                budget.heapUsage[i] > budget.heapBudget[i])
+                over = true;
+    seconds = over ? seconds + 1 : 0;
+    if (seconds < 5) return;
+    said = true;
+    logf("WARNING: video memory is over the limit; lower the texture quality");
+#ifdef _WIN32
+    std::thread([] {
+        Beep(800, 150);
+        Sleep(100);
+        Beep(800, 150);
+    }).detach();
+#endif
+}
+
 // Only the first time: after that every call fails the same way.
 void check_lost(VkDevice device, const DeviceData &data, VkResult result, const char *call) {
     static std::atomic<bool> said{false};
@@ -296,6 +328,7 @@ void log_speed(const DeviceData &data) {
     logf("speed: %.1f fps, average frame %.1f ms, slowest %.1f ms", frames / seconds,
          seconds * 1000 / frames, slowest);
     log_memory(data);
+    check_memory_limit(data);
     capture_report(data.capture);
     drv_report();
     crumbs_report();

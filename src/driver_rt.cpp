@@ -105,6 +105,7 @@ struct Device {
     // Built shaders, kept in a file: the driver did not reuse them by itself.
     VkPipelineCache cache = VK_NULL_HANDLE;
     unsigned saved = 0, reused = 0;  // made when last saved; how many the cache had
+    double busy = 0;               // seconds the driver spent building them
     // Making them in the background.
     std::deque<std::unique_ptr<Job>> queue;
     std::unordered_map<VkPipeline, uint64_t> pending;  // not ready yet: the job's id
@@ -624,8 +625,11 @@ void work(Device &d) {
         const auto waiting = d.pending.find(job->compute);
         if (waiting == d.pending.end() || waiting->second != job->id) continue;  // destroyed
         lock.unlock();
+        const auto from = std::chrono::steady_clock::now();
         build(d, *job);
+        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - from;
         lock.lock();
+        d.busy += took.count();
         // Save every 10, and when the queue is empty.
         if (d.made > d.saved && (d.queue.empty() || d.made >= d.saved + 10)) {
             d.saved = d.made;
@@ -636,9 +640,9 @@ void work(Device &d) {
     }
     if (--d.workers == 0 && !d.stopping)
         d.log("driver ray tracing: background done, %u pipelines ready after %.1f s, %llu dispatches did not wait, "
-              "shader fingerprint %llx, %u came ready from the saved file",
+              "shader fingerprint %llx, %u came ready from the saved file, %.1f s of building",
               d.made, std::chrono::duration<double>(std::chrono::steady_clock::now() - d.since).count(), d.early,
-              (unsigned long long)d.print, d.reused);
+              (unsigned long long)d.print, d.reused, d.busy);
     g_idle.notify_all();
 }
 }  // namespace
