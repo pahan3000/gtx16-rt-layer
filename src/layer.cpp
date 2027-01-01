@@ -648,6 +648,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info,
     GET(features2, vkGetPhysicalDeviceFeatures2);
     GET(memory2, vkGetPhysicalDeviceMemoryProperties2);
 #undef GET
+    if (!data.memory2)
+        data.memory2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(*out, "vkGetPhysicalDeviceMemoryProperties2KHR");
     if (!data.features2)
         data.features2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(*out, "vkGetPhysicalDeviceFeatures2KHR");
     {
@@ -1109,6 +1111,36 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     return next(device, wanted);
 }
 
+// VRAM limit (Playnite Overlay's VRAM setting): GTX16_VRAM_MB caps the budget the game is told about.
+// DXGI's live "video memory budget" comes from these numbers. Only NVIDIA cards, like the overlay's own fix.
+VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice gpu,
+                                                              VkPhysicalDeviceMemoryProperties2 *out) {
+    InstanceData data;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        data = g_instances[key(gpu)];
+    }
+    data.memory2(gpu, out);
+    const char *text = std::getenv("GTX16_VRAM_MB");
+    const long mb = text ? std::atol(text) : 0;
+    if (mb <= 0) return;
+    VkPhysicalDeviceProperties props{};
+    data.props(gpu, &props);
+    if (props.vendorID != 0x10de && !std::getenv("GTX16_ANY_GPU")) return;
+    for (auto *s = (VkBaseOutStructure *)out->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
+        auto *budget = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)s;
+        VkDeviceSize left = (VkDeviceSize)mb << 20;  // shared by all the card's own heaps
+        for (uint32_t i = 0; i < out->memoryProperties.memoryHeapCount; i++) {
+            if (!(out->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            if (budget->heapBudget[i] > left) budget->heapBudget[i] = left;
+            left -= budget->heapBudget[i];
+        }
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) logf("VRAM budget limited to %ld MB", mb);
+    }
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance,
                                                              const char *wanted) {
     HOOK("vkGetInstanceProcAddr", GetInstanceProcAddr);
@@ -1128,6 +1160,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
         !std::strcmp(wanted, "vkGetPhysicalDeviceFeatures2KHR"))
         return instance_of_handle(instance).features2 ? (PFN_vkVoidFunction)GetPhysicalDeviceFeatures2
                                                       : nullptr;
+    if (!std::strcmp(wanted, "vkGetPhysicalDeviceMemoryProperties2") ||
+        !std::strcmp(wanted, "vkGetPhysicalDeviceMemoryProperties2KHR"))
+        return instance_of_handle(instance).memory2 ? (PFN_vkVoidFunction)GetPhysicalDeviceMemoryProperties2
+                                                    : nullptr;
     PFN_vkGetInstanceProcAddr next;
     {
         std::lock_guard<std::mutex> guard(g_lock);
