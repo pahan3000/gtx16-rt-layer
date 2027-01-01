@@ -794,6 +794,35 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     }
 
     const bool driver = fake && triangle_mode() && drv_features(changed);
+    // First step towards NVIDIA's search for games that only ask for ray query (native Vulkan
+    // games): turn ray tracing pipelines on for them. Nothing uses it yet.
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR pipelines{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    std::vector<const char *> with_pipelines;
+    const char *wish = std::getenv("GTX16_DRIVER_RT");
+    if (fake && !driver && triangle_mode() && (!wish || *wish != '0')) {
+        bool has = false, structures = false, asked = false, feature = false;
+        for (const auto &e : exts) has |= !std::strcmp(e.extensionName, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+        for (uint32_t i = 0; i < changed.enabledExtensionCount; i++) {
+            const char *name = changed.ppEnabledExtensionNames[i];
+            structures |= !std::strcmp(name, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            asked |= !std::strcmp(name, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+            with_pipelines.push_back(name);
+        }
+        for (auto *s = (const VkBaseInStructure *)changed.pNext; s; s = s->pNext)
+            feature |= s->sType == pipelines.sType;
+        if (has && structures && !asked && !feature) {
+            with_pipelines.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+            changed.enabledExtensionCount = (uint32_t)with_pipelines.size();
+            changed.ppEnabledExtensionNames = with_pipelines.data();
+            pipelines.rayTracingPipeline = VK_TRUE;
+            pipelines.pNext = (void *)changed.pNext;
+            changed.pNext = &pipelines;
+            logf("ray tracing pipelines: turned on by the layer (not used yet)");
+        } else {
+            logf("ray tracing pipelines: left as the program asked (card has them: %d)", (int)has);
+        }
+    }
     if (fake) {
         // Says which layer file runs and why, so a wrong one is easy to spot.
         auto set = [](const char *name) { const char *v = std::getenv(name); return v ? v : "not set"; };
