@@ -31,7 +31,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts { uin
 // Safety limits. The program may rebuild a scene while the card is still tracing it, so the
 // tree can be half written. A search that never ends, or reads outside the buffer, loses the
 // graphics card.
-const uint kMaxSteps = 8192u, kMaxNodes = 1572864u, kLeaf = 4u;
+const uint kMaxSteps = 8192u, kMaxNodes = 1572864u, kLeaf = 2u;
 
 struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
 struct Query {
