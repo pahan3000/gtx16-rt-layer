@@ -2,10 +2,15 @@
 // own ray tracing does the search. What cannot be moved keeps using our search.
 #pragma once
 #include "rayquery.h"
+#include <atomic>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
 using DriverLog = void (*)(const char *, ...);
+
+// F8 in the game (layer.cpp). While true, the game's own compute pipeline runs instead of
+// the driver's ray tracing; without our own scene its rays all miss.
+extern std::atomic<bool> g_rays_off;
 
 // Before vkCreateDevice: turns on the features we need. False: the program did not ask for
 // ray tracing pipelines, so this path stays off. GTX16_DRIVER_RT=0 also turns it off.

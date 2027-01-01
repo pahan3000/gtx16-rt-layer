@@ -194,6 +194,7 @@ void barrier(const Device &d, VkCommandBuffer cmd, VkPipelineStageFlags from, Vk
 
 // The ray tracing version of the bound compute pipeline, or null. Call with g_lock held.
 const Traced *wanted(Device &d, VkCommandBuffer cmd) {
+    if (g_rays_off) return nullptr;
     const auto bound = d.bound.find(cmd);
     if (bound == d.bound.end()) return nullptr;
     const auto found = d.traced.find(bound->second.compute);

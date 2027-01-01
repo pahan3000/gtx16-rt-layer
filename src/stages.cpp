@@ -1,4 +1,5 @@
 #include "stages.h"
+#include "driver_rt.h"
 #include "rt_spv.h"
 
 #include <chrono>
@@ -236,7 +237,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t
         const auto bound = r.bound.find(cmd);
         if (!r.off && bound != r.bound.end()) {
             const auto found = r.traced.find(bound->second);
-            if (found != r.traced.end()) t = found->second;
+            if (found != r.traced.end() && !g_rays_off) t = found->second;
         }
         if (t.pipeline && !r.said_trace) {
             r.said_trace = true;

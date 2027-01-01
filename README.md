@@ -10,6 +10,11 @@ An early test: expect bugs and crashes. No promises and no support.
 The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 (tested hardware target: GTX 1660 Ti 6 GB laptop, Windows).
 
+## F8 key
+
+In the game, **F8** turns ray tracing off (low beep) and on again (high beep). It is for finding
+out whether a picture bug comes from the ray tracing.
+
 ## Stages
 
 1. A layer that only logs, and a small test program.

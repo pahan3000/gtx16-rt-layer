@@ -28,6 +28,8 @@
 #include <unordered_map>
 #include <vector>
 
+std::atomic<bool> g_rays_off{false};
+
 namespace {
 
 const char *const kLayerName = "VK_LAYER_GTX16_rt";
@@ -302,6 +304,20 @@ void log_speed(const DeviceData &data) {
     slowest = 0;
 }
 
+// F8 turns the ray tracing off and on while playing, to see whether a picture bug comes from
+// it. Low beep: off. High beep: on.
+void check_ray_key() {
+#ifdef _WIN32
+    static std::atomic<bool> was_down{false};
+    const bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+    if (was_down.exchange(down) || !down) return;
+    const bool off = !g_rays_off;
+    g_rays_off = off;
+    logf("F8: ray tracing %s", off ? "OFF" : "ON");
+    std::thread([off] { Beep(off ? 400 : 1200, 200); }).detach();  // Beep waits until done
+#endif
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
     DeviceData data;
     VkDevice device = VK_NULL_HANDLE;
@@ -314,6 +330,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInf
     check_lost(device, data, result, "vkQueuePresentKHR");
     g_last_picture = now_ms();
     log_speed(data);
+    check_ray_key();
     return result;
 }
 
