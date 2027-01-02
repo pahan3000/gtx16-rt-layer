@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Quake II RTX: in the normal mode the layer now steps aside and the game uses its own ray tracing.
+
 ## 0.2.0
 
 Early test: expect bugs and crashes. Offline only. It does not bypass anti-cheat.

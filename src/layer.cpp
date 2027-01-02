@@ -72,6 +72,7 @@ struct InstanceData {
     PFN_vkGetPhysicalDeviceMemoryProperties memory;
     PFN_vkGetPhysicalDeviceFeatures2 features2;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memory2;
+    bool own_rays = false;  // this game uses the driver's ray tracing by itself: leave it alone
 };
 
 // The thread that keeps asking a device if it is still alive.
@@ -131,6 +132,15 @@ bool uses_ray_query(const uint32_t *code, size_t bytes) {
     return false;
 }
 
+// Games known to have their own way to use the driver's ray tracing pipelines. Adding ray query
+// only makes them slower (Quake II RTX: 36 instead of 44 FPS on a GTX 1660 Ti). Not for the
+// OURS, HIT and MISS modes (GTX16_DRIVER_RT=0), which test our own search on them.
+bool has_own_rays(const VkApplicationInfo *app) {
+    const char *ours = std::getenv("GTX16_DRIVER_RT"), *force = std::getenv("GTX16_FORCE");
+    if ((ours && *ours == '0') || (force && *force == '1')) return false;
+    return app && app->pEngineName && !std::strcmp(app->pEngineName, "vkpt");  // Quake II RTX
+}
+
 // True if we must pretend that this GPU has ray query.
 // GTX16_FORCE=1 also does it on GPUs that have it (for testing).
 bool needs_fake(const InstanceData &data, VkPhysicalDevice gpu) {
@@ -145,7 +155,7 @@ bool needs_fake(const InstanceData &data, VkPhysicalDevice gpu) {
         structure |= !std::strcmp(e.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     }
     const char *force = std::getenv("GTX16_FORCE");
-    return pipeline && structure && (!query || (force && *force == '1'));
+    return pipeline && structure && !data.own_rays && (!query || (force && *force == '1'));
 }
 
 InstanceData instance_of(VkPhysicalDevice gpu) {
@@ -725,14 +735,17 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo *info,
         data.memory2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(*out, "vkGetPhysicalDeviceMemoryProperties2KHR");
     if (!data.features2)
         data.features2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(*out, "vkGetPhysicalDeviceFeatures2KHR");
+    const VkApplicationInfo *app = info->pApplicationInfo;
+    data.own_rays = has_own_rays(app);
     {
         std::lock_guard<std::mutex> guard(g_lock);
         g_instances[key(*out)] = data;
     }
-    const VkApplicationInfo *app = info->pApplicationInfo;
     logf("--- layer loaded, instance created ---");
     logf("app: %s", app && app->pApplicationName ? app->pApplicationName : "(none)");
     logf("engine: %s", app && app->pEngineName ? app->pEngineName : "(none)");
+    if (data.own_rays)
+        logf("stepping aside: this game has its own ray tracing, so ray query is not added");
     return result;
 }
 
