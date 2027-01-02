@@ -88,8 +88,9 @@ bool store_open(ShaderStore &s, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, c
 }
 
 bool store_pipeline(const ShaderStore &s, uint64_t name, const VkRayTracingPipelineCreateInfoKHR &info,
-                    VkPipeline &out, bool &loaded, bool &refused) {
-    loaded = refused = false;
+                    VkPipeline &out, bool &loaded, std::string &why) {
+    loaded = false;
+    why.clear();
     VkRayTracingPipelineCreateInfoKHR copy = info;
     char hex[24];
     std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)name);
@@ -109,16 +110,27 @@ bool store_pipeline(const ShaderStore &s, uint64_t name, const VkRayTracingPipel
         std::vector<VkPipelineBinaryKHR> binaries(count);
         VkPipelineBinaryHandlesInfoKHR handles{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR, nullptr, count,
                                                binaries.data()};
-        if (s.create(s.device, &from, nullptr, &handles) == VK_SUCCESS) {
+        const VkResult made = s.create(s.device, &from, nullptr, &handles);
+        VkResult built = VK_SUCCESS;
+        if (made == VK_SUCCESS) {
             VkPipelineBinaryInfoKHR use{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, info.pNext, count, binaries.data()};
+            // Only the flags go along: creation feedback and the like are left out.
+            VkPipelineCreateFlags2CreateInfo only{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+            const auto *given = static_cast<const VkPipelineCreateFlags2CreateInfo *>(info.pNext);
+            if (given && given->sType == only.sType) {
+                only.flags = given->flags;
+                use.pNext = &only;
+            }
             copy.pNext = &use;
-            loaded = s.pipelines(s.device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &copy, nullptr, &out) == VK_SUCCESS;
+            built = s.pipelines(s.device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &copy, nullptr, &out);
+            loaded = built == VK_SUCCESS;
             copy.pNext = info.pNext;
         }
         for (VkPipelineBinaryKHR b : binaries)
             if (b) s.destroy(s.device, b, nullptr);
         if (loaded) return true;
-        refused = true;
+        why = "load: binaries " + std::to_string(int(made)) + ", pipeline " + std::to_string(int(built)) + ", parts " +
+              std::to_string(count);
         out = VK_NULL_HANDLE;
         std::remove(file.c_str());  // the driver did not take it: make it again
     }

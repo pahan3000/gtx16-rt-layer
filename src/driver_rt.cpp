@@ -641,10 +641,11 @@ void build(Device &d, Job &job) {
         const auto from = std::chrono::steady_clock::now();
         // First only if it needs no compiling: this tells whether saving shaders works.
         bool asks = g_can_ask;
-        bool stored = false, refused = false;
+        bool stored = false;
+        std::string why;
         VkResult result = VK_PIPELINE_COMPILE_REQUIRED;
 #ifdef VK_KHR_pipeline_binary
-        if (d.own_save && store_pipeline(d.store, shader_name(job), create, t.pipeline, stored, refused)) {
+        if (d.own_save && store_pipeline(d.store, shader_name(job), create, t.pipeline, stored, why)) {
             result = VK_SUCCESS;
             asks = true;  // we know whether it was compiled
         }
@@ -670,7 +671,7 @@ void build(Device &d, Job &job) {
             std::lock_guard<std::mutex> guard(g_lock);
             if (stored) d.reused++;
 #ifdef VK_KHR_pipeline_binary
-            if (refused) d.log("driver ray tracing: the driver did not take a saved shader, made it again");
+            if (!why.empty()) d.log("driver ray tracing: the driver did not take a saved shader (%s)", why.c_str());
 #endif
             d.log("driver ray tracing: shader %016llx ready in %.2f s, without compiling: %s",
                   (unsigned long long)print, took.count(), !asks ? "not asked" : stored ? "yes" : "no");
