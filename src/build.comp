@@ -369,6 +369,73 @@ void node_box(uint me) {
     scene.v[2u + me * 2u].xyz = hi;
 }
 
+// The last step packs the tree for the search (trace.comp): one block for each inner node,
+// with the boxes of up to 4 nodes under it (its children's children, or a child that is a
+// leaf). The card then reads 4 boxes at once and needs half as many steps down the tree.
+// A block is 4 vec4: where its boxes start and how large one step is (3 floats each), then
+// 6 bytes for each box (lowest and highest corner, in those steps, rounded outwards) and
+// the 4 children: a block, or kLeafRef + a triangle, or kNoRef.
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Blocks { uint w[]; };
+const uint kWide = 1u + kMaxScene * 8u + 65536u * 6u;  // in vec4, as in trace.comp
+const uint kLeafRef = 0x80000000u, kNoRef = 0xffffffffu;
+
+void pack_node(uint me) {
+    Records sizes = Records(push.work);
+    uint leaves = sizes.v[0].w;
+    if (leaves == 0u || me >= max(leaves, 2u) - 1u) return;  // not an inner node
+    Vectors scene = Vectors(push.scene);
+    uint found[4];
+    uint n = 0u;
+    if (leaves == 1u) found[n++] = 0u;  // the top is the only leaf
+    else {
+        uint child[2] = uint[2](uint(scene.v[1u + me * 2u].w), uint(-scene.v[2u + me * 2u].w));
+        for (uint k = 0u; k < 2u; k++) {
+            uint c = child[k];
+            if (c >= leaves - 1u) found[n++] = c;
+            else {
+                found[n++] = uint(scene.v[1u + c * 2u].w);
+                found[n++] = uint(-scene.v[2u + c * 2u].w);
+            }
+        }
+    }
+    vec3 lo[4], hi[4];
+    bool used[4];
+    vec3 low = vec3(1e30), high = vec3(-1e30);
+    for (uint k = 0u; k < n; k++) {
+        lo[k] = clamp(scene.v[1u + found[k] * 2u].xyz, vec3(-1e30), vec3(1e30));
+        hi[k] = clamp(scene.v[2u + found[k] * 2u].xyz, vec3(-1e30), vec3(1e30));
+        used[k] = all(lessThanEqual(lo[k], hi[k]));  // false: only switched off triangles
+        if (used[k]) {
+            low = min(low, lo[k]);
+            high = max(high, hi[k]);
+        }
+    }
+    // A little more than 1/255, so that rounding outwards always fits in a byte.
+    vec3 size = max((high - low) / 253.0, vec3(1e-30));
+    uint bytes[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
+    uvec4 refs = uvec4(kNoRef);
+    for (uint k = 0u; k < n; k++) {
+        if (!used[k]) continue;
+        uvec3 a = uvec3(clamp(floor((lo[k] - low) / size - 0.01), vec3(0.0), vec3(255.0)));
+        uvec3 c = uvec3(clamp(ceil((hi[k] - low) / size + 0.01), vec3(0.0), vec3(255.0)));
+        uint six[6] = uint[6](a.x, a.y, a.z, c.x, c.y, c.z);
+        for (uint i = 0u; i < 6u; i++) {
+            uint at = k * 6u + i;
+            bytes[at / 4u] |= six[i] << (at % 4u * 8u);
+        }
+        refs[k] = leaves == 1u || found[k] >= leaves - 1u ? kLeafRef | (found[k] - (leaves - 1u))
+                                                         : found[k];
+    }
+    Blocks blocks = Blocks(at(push.scene, kWide * 16u));
+    uint to = me * 16u;
+    for (uint k = 0u; k < 3u; k++) {
+        blocks.w[to + k] = floatBitsToUint(low[k]);
+        blocks.w[to + 3u + k] = floatBitsToUint(size[k]);
+    }
+    for (uint i = 0u; i < 6u; i++) blocks.w[to + 6u + i] = bytes[i];
+    for (uint k = 0u; k < 4u; k++) blocks.w[to + 12u + k] = refs[k];
+}
+
 void main() {
     uint me = gl_GlobalInvocationID.x;
     if (push.step == 0u) { if (me < push.count) keep_triangle(me); }
@@ -379,5 +446,6 @@ void main() {
     else if (push.step == 5u) group_boxes(me);
     else if (push.step == 8u) node_box(me);
     else if (push.step == 6u) grow_bounds(me);
+    else if (push.step == 9u) pack_node(me);
     else make_key(me);
 }

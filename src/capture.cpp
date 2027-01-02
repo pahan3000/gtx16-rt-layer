@@ -25,10 +25,12 @@ namespace {
 
 const uint32_t kMaxTriangles = 3 << 19;  // 1.5 million  // as in build.comp and sort.comp
 // Header, at most one node per triangle (2 vec4 each), 4 vec4 per triangle (see trace.comp).
-// After the room for the triangles: two 3x4 matrices for each placed object.
+// After the room for the triangles: two 3x4 matrices for each placed object. Then the tree
+// packed for the search: a block of 4 vec4 for each inner node (see build.comp).
 const uint32_t kMaxMatrices = 65536;
 const VkDeviceSize kMatricesAt = 1 + VkDeviceSize(kMaxTriangles) * 8;  // in vec4
-const VkDeviceSize kSceneBytes = (kMatricesAt + VkDeviceSize(kMaxMatrices) * 6) * 16;
+const VkDeviceSize kWideAt = kMatricesAt + VkDeviceSize(kMaxMatrices) * 6;  // in vec4
+const VkDeviceSize kSceneBytes = (kWideAt + VkDeviceSize(kMaxTriangles) * 4) * 16;
 // Several scenes: up to this many buffers. Only the first has the table trace.comp reads
 // after its matrices (the scene built last, then one entry for each buffer).
 const uint32_t kScenes = 4;
@@ -564,6 +566,7 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     // node's box from those.
     for (push.objects = 1; push.objects <= 6; push.objects++) step(c, cmd, push, 5, 0, 16);
     step(c, cmd, push, 8, 0, 16);
+    step(c, cmd, push, 9, 0, 16);        // the tree packed for the search
     time_end(c, cmd, timed);
     // Tell the shaders where the scene of this acceleration structure is.
     VkAccelerationStructureDeviceAddressInfoKHR where{

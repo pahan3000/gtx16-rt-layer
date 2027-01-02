@@ -24,23 +24,27 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sc
 // (acceleration structure address, scene address) for each scene. The layer puts the address
 // of that first buffer in place of the two numbers in gtx16_start.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Table { uvec4 v[]; };
-const uint kTable = 1u + 1572864u * 8u + 65536u * 6u, kScenes = 4u;
+const uint kTable = 1u + 1572864u * 12u + 65536u * 6u, kScenes = 4u;
+// The tree packed for the search: 4 vec4 for each block, after the matrices (build.comp).
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Blocks { uvec4 v[]; };
+const uint kWide = 1u + 1572864u * 8u + 65536u * 6u;
+const uint kLeafRef = 0x80000000u, kNoRef = 0xffffffffu;
 // Ray counters (src/capture.cpp): rays, hits, rays on an empty scene, rays on a guessed scene,
 // hits in a guessed scene, boxes checked, triangles checked. Only about 1 ray in 64 is counted, to keep it fast.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts { uint v[]; };
 // Safety limits. The program may rebuild a scene while the card is still tracing it, so the
 // tree can be half written. A search that never ends, or reads outside the buffer, loses the
 // graphics card.
-const uint kMaxSteps = 8192u, kMaxTriangles = 1572864u, kMaxNodes = 2u * kMaxTriangles, kLeaf = 1u;
+const uint kMaxSteps = 8192u, kMaxTriangles = 1572864u, kMaxNodes = 2u * kMaxTriangles;
 
 struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
 struct Query {
     vec4 origin;  // w: tmin
     vec4 dir;     // w: tmax
     uvec4 info;   // ray flags, cull mask, not used, 1: search is over
-    uvec4 walk;   // nodes left on the stack, next triangle of the leaf, end of the leaf
+    uvec4 walk;   // entries on the stack, next triangle of the leaf, end of the leaf, work done
     uvec4 from;    // xy: address of the scene buffer to search
-    uint stack[48];  // as deep as the tree can get
+    uint stack[64];  // blocks and leaves still to search
     Hit committed;
     Hit candidate;
 };
@@ -67,7 +71,7 @@ void gtx16_start(inout Query q, uint flags, uint mask, vec3 origin, float tmin, 
     // z: the HIT test is on (src/capture.cpp puts it next to the heap's address).
     q.info = uvec4(flags, mask, Table(first).v[kTable + kScenes + 1u].z, 0u);
     q.walk = uvec4(1u, 0u, 0u, 0u);
-    q.stack[0] = 0u;  // the top of the tree
+    q.stack[0] = 0u;  // the top block
     q.committed = none;
     q.candidate = none;
 }
@@ -127,7 +131,7 @@ float gtx16_enter(vec3 lo, vec3 hi, vec3 origin, vec3 inv, float tmin, float lim
 bool gtx16_proceed(inout Query q) {
     uvec2 where = q.from.xy;
     uint nodes = min(uint(scene.v[0].x), kMaxNodes);
-    uint steps = 0u;  // nodes looked at in this call
+    uint steps = 0u;  // blocks and leaves looked at in this call
     uint flags = q.info.x;
     uint tested = 0u;  // triangles looked at in this call
     if (q.info.w != 0u || (flags & 0x100u) != 0u) return false;
@@ -155,15 +159,17 @@ bool gtx16_proceed(inout Query q) {
     // Avoid dividing by zero for rays that run along an axis.
     vec3 inv = 1.0 / mix(dir, vec3(1e-20), lessThan(abs(dir), vec3(1e-20)));
     uint top = q.walk.x, next = q.walk.y, end = q.walk.z;
-    uint stack[48];  // a copy, which is much faster than the query's own
+    uint stack[64];  // a copy, which is much faster than the query's own
     for (uint k = 0u; k < top; k++) stack[k] = q.stack[k];
     vec3 best = vec3(0.0);  // distance, u, v of the closest solid triangle found now
     uint hit = 0u;
     bool seen = false;
     float side = 0.0;
-    // The nearer child of the last node, if it is to be searched next. Never set when a call ends.
-    vec4 lo = vec4(0.0), hi = vec4(0.0);
-    bool near_kept = false;
+    // The block or leaf to look at next, without the stack. kNoRef when a call ends.
+    uint cur = kNoRef;
+    uint carry;
+    uint low = uaddCarry(where.x, kWide * 16u, carry);
+    Blocks blocks = Blocks(uvec2(low, where.y + carry));
     while (true) {
         while (next < end) {  // the triangles of the leaf
             uint c = corners + next++ * 4u;
@@ -203,44 +209,44 @@ bool gtx16_proceed(inout Query q) {
                 next = end;
             }
         }
-        if (seen || (!near_kept && top == 0u) || steps++ >= kMaxSteps) break;
-        if (!near_kept) {  // take a node from the stack
-            uint n = stack[--top];
-            lo = scene.v[1u + n * 2u];
-            hi = scene.v[2u + n * 2u];
-            // Its box again: a hit found since it was put there may be closer.
-            if (gtx16_enter(lo.xyz, hi.xyz, origin, inv, tmin, limit) == 1e31) continue;
-        }
-        near_kept = false;
-        uint first = uint(lo.w);
-        if (hi.w < 0.0) {  // not a leaf: look at both children
-            // No room on the stack: leave them out.
-            uint a = first, b = uint(-hi.w);
-            if (a >= nodes || b >= nodes || top > 46u) continue;
-            vec4 alo = scene.v[1u + a * 2u], ahi = scene.v[2u + a * 2u];
-            vec4 blo = scene.v[1u + b * 2u], bhi = scene.v[2u + b * 2u];
-            float ta = gtx16_enter(alo.xyz, ahi.xyz, origin, inv, tmin, limit);
-            float tb = gtx16_enter(blo.xyz, bhi.xyz, origin, inv, tmin, limit);
-            // The nearer child is searched first, straight away: its box is already read. A hit
-            // in it often means the farther one does not need to be searched at all.
-            if (tb < ta) {
-                b = a;
-                lo = blo;
-                hi = bhi;
-                if (ta < 1e31) stack[top++] = b;
-                near_kept = true;
-            } else if (ta < 1e31) {
-                if (tb < 1e31) stack[top++] = b;
-                lo = alo;
-                hi = ahi;
-                near_kept = true;
-            }
+        if (seen || (cur == kNoRef && top == 0u) || steps++ >= kMaxSteps) break;
+        if (cur == kNoRef) cur = stack[--top];
+        if ((cur & kLeafRef) != 0u) {  // a leaf: test its triangle
+            uint t = cur & ~kLeafRef;
+            cur = kNoRef;
+            if (t >= kMaxTriangles) continue;
+            next = t;
+            end = t + 1u;
             continue;
         }
-        uint count = uint(hi.w);
-        if (count > kLeaf || first > kMaxTriangles - count) continue;
-        next = first;
-        end = first + count;
+        if (cur >= kMaxTriangles) { cur = kNoRef; continue; }
+        uvec4 head = blocks.v[cur * 4u], mid = blocks.v[cur * 4u + 1u];
+        uvec4 tail = blocks.v[cur * 4u + 2u], refs = blocks.v[cur * 4u + 3u];
+        vec3 corner = uintBitsToFloat(head.xyz);
+        vec3 size = uintBitsToFloat(uvec3(head.w, mid.xy));
+        // Where the ray goes into each of the 4 boxes, 1e31 if it misses.
+        uint bytes[6] = uint[6](mid.z, mid.w, tail.x, tail.y, tail.z, tail.w);
+        vec4 near;
+        for (int k = 0; k < 4; k++) {
+            int at = k * 48;  // in bits
+            uint six[6];
+            for (int i = 0; i < 6; i++)
+                six[i] = (bytes[(at + i * 8) >> 5] >> ((at + i * 8) & 31)) & 0xffu;
+            vec3 blo = corner + vec3(six[0], six[1], six[2]) * size;
+            vec3 bhi = corner + vec3(six[3], six[4], six[5]) * size;
+            near[k] = refs[k] == kNoRef ? 1e31 : gtx16_enter(blo, bhi, origin, inv, tmin, limit);
+        }
+        // Sort them, nearest first: a hit in a near box often means the far ones are not needed.
+        if (near.y < near.x) { near.xy = near.yx; refs.xy = refs.yx; }
+        if (near.w < near.z) { near.zw = near.wz; refs.zw = refs.wz; }
+        if (near.z < near.x) { near.xz = near.zx; refs.xz = refs.zx; }
+        if (near.w < near.y) { near.yw = near.wy; refs.yw = refs.wy; }
+        if (near.z < near.y) { near.yz = near.zy; refs.yz = refs.zy; }
+        // No room on the stack: leave them out.
+        if (near.w < 1e31 && top < 64u) stack[top++] = refs.w;
+        if (near.z < 1e31 && top < 64u) stack[top++] = refs.z;
+        if (near.y < 1e31 && top < 64u) stack[top++] = refs.y;
+        cur = near.x < 1e31 ? refs.x : kNoRef;
     }
     // Work done so far, for the counters: boxes in the low half, triangles in the high half.
     uint work = min((q.walk.w & 0xffffu) + steps, 0xffffu) | (min((q.walk.w >> 16u) + tested, 0xffffu) << 16u);
