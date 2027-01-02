@@ -56,7 +56,7 @@ the layer only: no files are put into the game folder. For DirectX 12 games use
 
 ## Play (easy way)
 
-1. On GitHub open **Releases**, open **Nightly**, and download the `.zip`.
+1. On GitHub open **Releases**, open the newest version, and download the `.zip`.
 2. Unzip it into a new folder.
 3. Double-click **PLAY.bat**.
 

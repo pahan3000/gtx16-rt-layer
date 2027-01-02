@@ -1,0 +1,30 @@
+# A pushed tag like v0.2.0 builds and publishes that version, with its part of CHANGELOG.md.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: gtx16-windows
+          path: files
+      - name: Publish
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="## $version" '$0 == v {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no part for $version"; exit 1; }
+          zip="$PWD/gtx16-rt-layer-$GITHUB_REF_NAME.zip"
+          (cd files && zip -qr "$zip" .)
+          gh release create "$GITHUB_REF_NAME" "$zip" --prerelease --title "$GITHUB_REF_NAME" --notes-file notes.md
