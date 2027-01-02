@@ -14,7 +14,6 @@
 #include "driver_rt.h"
 #include "stages.h"
 #include "stable.h"
-#include "vram.h"
 #include "rayquery.h"
 
 #include <atomic>
@@ -185,8 +184,6 @@ void count_rewrite(VkDevice device) {
     if (n <= 20 || n % 100 == 0) logf("ray query shader rewritten (%u so far)", n);
 }
 
-std::atomic<unsigned> g_told_mb{0};  // 0: the program has not asked through a limited query
-
 // How much graphics card memory the program uses, and how much Windows lets it have.
 void log_memory(const DeviceData &data) {
     if (!data.memory2) return;
@@ -200,7 +197,6 @@ void log_memory(const DeviceData &data) {
         if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
             logf("memory: heap %u uses %u MB, Windows budget %u MB", i, (unsigned)(budget.heapUsage[i] >> 20),
                  (unsigned)(budget.heapBudget[i] >> 20));
-    if (const unsigned told = g_told_mb) logf("memory: the game was last told a budget of %u MB", told);
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX own{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own))
@@ -208,7 +204,7 @@ void log_memory(const DeviceData &data) {
 #endif
 }
 
-// Called once a second. Says so once, with two short beeps, when the program has used more
+// Called once a second. Says so once, in the log, when the program has used more
 // video memory than Windows allows for 5 seconds in a row.
 void check_memory_limit(const DeviceData &data) {
     static int seconds = 0;  // log_speed holds its lock
@@ -231,13 +227,6 @@ void check_memory_limit(const DeviceData &data) {
     if (seconds < 5) return;
     said = true;
     logf("WARNING: video memory is over the limit; lower the texture quality");
-#ifdef _WIN32
-    std::thread([] {
-        Beep(800, 150);
-        Sleep(100);
-        Beep(800, 150);
-    }).detach();
-#endif
 }
 
 // Only the first time: after that every call fails the same way.
@@ -358,7 +347,7 @@ void log_speed(const DeviceData &data) {
 }
 
 // F8 turns the ray tracing off and on while playing, to see whether a picture bug comes from
-// it. Low beep: off. High beep: on.
+// it.
 void check_ray_key() {
 #ifdef _WIN32
     static std::atomic<bool> was_down{false};
@@ -367,7 +356,6 @@ void check_ray_key() {
     const bool off = !g_rays_off;
     g_rays_off = off;
     logf("F8: ray tracing %s", off ? "OFF" : "ON");
-    std::thread([off] { Beep(off ? 400 : 1200, 200); }).detach();  // Beep waits until done
 #endif
 }
 
@@ -1245,51 +1233,6 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     return stages_hook(device, wanted, device_function(device, wanted));
 }
 
-// VRAM limit (Playnite Overlay's VRAM setting): GTX16_VRAM_MB caps the budget the game is told about.
-// DXGI's live "video memory budget" comes from these numbers. Only NVIDIA cards, like the overlay's own fix.
-VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice gpu,
-                                                              VkPhysicalDeviceMemoryProperties2 *out) {
-    InstanceData data;
-    {
-        std::lock_guard<std::mutex> guard(g_lock);
-        data = g_instances[key(gpu)];
-    }
-    data.memory2(gpu, out);
-    const char *text = std::getenv("GTX16_VRAM_MB");
-    const long mb = text ? std::atol(text) : 0;
-    if (mb <= 0) return;
-    VkPhysicalDeviceProperties props{};
-    data.props(gpu, &props);
-    if (props.vendorID != 0x10de && !std::getenv("GTX16_ANY_GPU")) return;
-    for (auto *s = (VkBaseOutStructure *)out->pNext; s; s = s->pNext) {
-        if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
-        auto *budget = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)s;
-        VkDeviceSize usage = 0, windows = 0;
-        for (uint32_t i = 0; i < out->memoryProperties.memoryHeapCount; i++) {
-            if (!(out->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-            usage += budget->heapUsage[i];
-            windows += budget->heapBudget[i];
-        }
-        static std::mutex lock;
-        static VramAsk ask;
-        static const auto start = std::chrono::steady_clock::now();
-        VkDeviceSize left;  // shared by all the card's own heaps
-        {
-            std::lock_guard<std::mutex> guard(lock);
-            left = ask.told((uint64_t)mb << 20, windows, usage,
-                            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-        }
-        g_told_mb = (unsigned)(left >> 20);
-        for (uint32_t i = 0; i < out->memoryProperties.memoryHeapCount; i++) {
-            if (!(out->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-            if (budget->heapBudget[i] > left) budget->heapBudget[i] = left;
-            left -= budget->heapBudget[i];
-        }
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true)) logf("VRAM budget limited to %ld MB", mb);
-    }
-}
-
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance,
                                                              const char *wanted) {
     HOOK("vkGetInstanceProcAddr", GetInstanceProcAddr);
@@ -1309,10 +1252,6 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance
         !std::strcmp(wanted, "vkGetPhysicalDeviceFeatures2KHR"))
         return instance_of_handle(instance).features2 ? (PFN_vkVoidFunction)GetPhysicalDeviceFeatures2
                                                       : nullptr;
-    if (!std::strcmp(wanted, "vkGetPhysicalDeviceMemoryProperties2") ||
-        !std::strcmp(wanted, "vkGetPhysicalDeviceMemoryProperties2KHR"))
-        return instance_of_handle(instance).memory2 ? (PFN_vkVoidFunction)GetPhysicalDeviceMemoryProperties2
-                                                    : nullptr;
     PFN_vkGetInstanceProcAddr next;
     {
         std::lock_guard<std::mutex> guard(g_lock);

@@ -18,16 +18,12 @@ file. Then send back `logs.zip`.
 
 ## F8 key
 
-In the game, **F8** turns ray tracing off (low beep) and on again (high beep). It is for finding
+In the game, **F8** turns ray tracing off and on again. It is for finding
 out whether a picture bug comes from the ray tracing.
 
 ## Video memory warning
 
-Two short beeps (once per start) mean the game uses more video memory than Windows allows.
-
-With a VRAM limit set (`GTX16_VRAM_MB`), a game that goes over it is now told a smaller budget
-(never below two thirds of it) until it comes back under. A game may still ignore it.
-The log shows both numbers: the real Windows budget and what the game was told.
+The log says when a game uses more video memory than Windows allows.
 
 ## Stages
 

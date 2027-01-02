@@ -18,10 +18,8 @@ Early test: expect bugs and crashes. Offline only. It does not bypass anti-cheat
 - A native Vulkan game's ray shaders can run on the NVIDIA driver's ray tracing.
 
 ### Video memory
-- A VRAM limit (`GTX16_VRAM_MB`). A game over it is asked to use less. A game may ignore this
-  (Gears of War: E-Day does).
-- Two short beeps when a game uses more video memory than Windows allows.
-- The log shows what the game was told and how much RAM + page file it uses.
+- The log says when a game uses more video memory than Windows allows.
+- The log shows how much RAM + page file the game uses.
 
 ### Changes
 - Faster search tree (2 triangles per leaf).
