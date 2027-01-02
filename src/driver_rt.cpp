@@ -502,6 +502,53 @@ bool own(Job &job) {
     return true;
 }
 
+#ifdef VK_KHR_pipeline_binary
+// The name of a shader's file, from everything that goes into its pipeline. NVIDIA's own
+// vkGetPipelineKeyKHR gave every shader the same all-zero name.
+uint64_t shader_name(const Job &job) {
+    uint64_t h = 1469598103934665603ull;  // FNV-1a
+    auto add = [&h](const void *data, size_t size) {
+        for (size_t i = 0; i < size; i++) h = (h ^ static_cast<const unsigned char *>(data)[i]) * 1099511628211ull;
+    };
+    add(job.code.data(), job.code.size() * 4);
+    add(kHitSpv, sizeof(kHitSpv)), add(kSeenSpv, sizeof(kSeenSpv)), add(kMissSpv, sizeof(kMissSpv));
+    add(job.stage.pName, std::strlen(job.stage.pName));
+    if (const VkSpecializationInfo *s = job.stage.pSpecializationInfo) {
+        for (uint32_t i = 0; i < s->mapEntryCount; i++) {
+            const VkSpecializationMapEntry &e = s->pMapEntries[i];
+            add(&e.constantID, 4), add(&e.offset, 4), add(&e.size, sizeof(e.size));
+        }
+        add(s->pData, s->dataSize);
+    }
+    for (uint32_t i = 0; job.mapped && i < job.mapping.mappingCount; i++) {
+        VkDescriptorSetAndBindingMappingEXT m = job.mapping.pMappings[i];
+        add(&m.descriptorSet, 4), add(&m.firstBinding, 4), add(&m.bindingCount, 4);
+        add(&m.resourceMask, sizeof(m.resourceMask)), add(&m.source, sizeof(m.source));
+        // A sampler is hashed by what it holds: its address differs every run.
+        const VkSamplerCreateInfo **sampler = nullptr;
+        if (sampler_of(m, sampler) && sampler && *sampler) {
+            const size_t from = offsetof(VkSamplerCreateInfo, flags);
+            const size_t to = offsetof(VkSamplerCreateInfo, unnormalizedCoordinates) + sizeof(VkBool32);
+            add(reinterpret_cast<const char *>(*sampler) + from, to - from);
+            *sampler = nullptr;
+        }
+        const auto &u = m.sourceData;
+        size_t size = sizeof(u);
+        switch (m.source) {
+        case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT: size = sizeof(u.constantOffset); break;
+        case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT: size = sizeof(u.pushIndex); break;
+        case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT: size = sizeof(u.indirectIndex); break;
+        case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_DATA_EXT: size = sizeof(u.pushDataOffset); break;
+        case VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT: size = sizeof(u.pushAddressOffset); break;
+        case VK_DESCRIPTOR_MAPPING_SOURCE_INDIRECT_ADDRESS_EXT: size = sizeof(u.indirectAddress); break;
+        default: break;
+        }
+        add(&u, size);
+    }
+    return h;
+}
+#endif
+
 std::mutex g_file;  // one writer of the cache file at a time
 
 std::string cache_file() {
@@ -594,10 +641,10 @@ void build(Device &d, Job &job) {
         const auto from = std::chrono::steady_clock::now();
         // First only if it needs no compiling: this tells whether saving shaders works.
         bool asks = g_can_ask;
-        bool stored = false;
+        bool stored = false, refused = false;
         VkResult result = VK_PIPELINE_COMPILE_REQUIRED;
 #ifdef VK_KHR_pipeline_binary
-        if (d.own_save && store_pipeline(d.store, create, t.pipeline, stored)) {
+        if (d.own_save && store_pipeline(d.store, shader_name(job), create, t.pipeline, stored, refused)) {
             result = VK_SUCCESS;
             asks = true;  // we know whether it was compiled
         }
@@ -622,6 +669,9 @@ void build(Device &d, Job &job) {
             for (const uint32_t word : job.code) print = (print ^ word) * 1099511628211ull;
             std::lock_guard<std::mutex> guard(g_lock);
             if (stored) d.reused++;
+#ifdef VK_KHR_pipeline_binary
+            if (refused) d.log("driver ray tracing: the driver did not take a saved shader, made it again");
+#endif
             d.log("driver ray tracing: shader %016llx ready in %.2f s, without compiling: %s",
                   (unsigned long long)print, took.count(), !asks ? "not asked" : stored ? "yes" : "no");
         }

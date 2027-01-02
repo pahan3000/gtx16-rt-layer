@@ -19,6 +19,7 @@ struct ShaderStore {
 bool store_open(ShaderStore &s, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, const std::string &folder);
 // Makes the pipeline from its file, or compiles it and writes the file. loaded: no compiling was
 // needed. False: this way did not work; the caller makes the pipeline as before.
-bool store_pipeline(const ShaderStore &s, const VkRayTracingPipelineCreateInfoKHR &info,
-                    VkPipeline &out, bool &loaded);
+// name: differs for any two different pipelines. refused: there was a file the driver did not take.
+bool store_pipeline(const ShaderStore &s, uint64_t name, const VkRayTracingPipelineCreateInfoKHR &info,
+                    VkPipeline &out, bool &loaded, bool &refused);
 #endif

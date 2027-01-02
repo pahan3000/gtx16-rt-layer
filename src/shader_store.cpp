@@ -87,19 +87,13 @@ bool store_open(ShaderStore &s, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, c
     return ok;
 }
 
-bool store_pipeline(const ShaderStore &s, const VkRayTracingPipelineCreateInfoKHR &info,
-                    VkPipeline &out, bool &loaded) {
-    loaded = false;
+bool store_pipeline(const ShaderStore &s, uint64_t name, const VkRayTracingPipelineCreateInfoKHR &info,
+                    VkPipeline &out, bool &loaded, bool &refused) {
+    loaded = refused = false;
     VkRayTracingPipelineCreateInfoKHR copy = info;
-    VkPipelineCreateInfoKHR wrapped{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &copy};
-    VkPipelineBinaryKeyKHR name{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
-    if (s.key(s.device, &wrapped, &name) != VK_SUCCESS || name.keySize > sizeof(name.key)) return false;
-    std::string file = s.folder + "/";
-    for (uint32_t i = 0; i < name.keySize; i++) {
-        char hex[3];
-        std::snprintf(hex, sizeof(hex), "%02x", name.key[i]);
-        file += hex;
-    }
+    char hex[24];
+    std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)name);
+    const std::string file = s.folder + "/" + hex;
 
     std::vector<Saved> saved;
     if (read(file, s.driver, saved)) {
@@ -124,6 +118,7 @@ bool store_pipeline(const ShaderStore &s, const VkRayTracingPipelineCreateInfoKH
         for (VkPipelineBinaryKHR b : binaries)
             if (b) s.destroy(s.device, b, nullptr);
         if (loaded) return true;
+        refused = true;
         out = VK_NULL_HANDLE;
         std::remove(file.c_str());  // the driver did not take it: make it again
     }
