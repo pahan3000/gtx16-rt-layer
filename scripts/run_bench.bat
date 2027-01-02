@@ -9,6 +9,7 @@ set "GTX16_LOG=%~dp0logs\gtx16_layer_bench.log"
 del logs\gtx16_layer_bench.log 2>nul
 set "GTX16_TRIANGLE=1"
 set "GTX16_BENCH=1"
+set "GTX16_TIMES=1"
 echo Testing, this takes a little while...
 gtx16_test.exe > logs\gtx16_bench.txt 2>&1
 type logs\gtx16_bench.txt
