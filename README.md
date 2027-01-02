@@ -10,6 +10,12 @@ An early test: expect bugs and crashes. No promises and no support.
 The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 (tested hardware target: GTX 1660 Ti 6 GB laptop, Windows).
 
+## Saved shaders test
+
+Double-click **run_saved_test.bat** in the `out` folder. It runs the small DirectX 12 test twice
+and shows whether the second run reused the saved shaders. It does not touch the game's saved
+file. Then send back `logs.zip`.
+
 ## F8 key
 
 In the game, **F8** turns ray tracing off (low beep) and on again (high beep). It is for finding

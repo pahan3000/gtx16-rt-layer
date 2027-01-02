@@ -571,14 +571,22 @@ void build(Device &d, Job &job) {
         VkPipelineCreationFeedbackCreateInfo asked{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
                                                    nullptr, &feedback, 4, each};
         flags.pNext = &asked;
+        const auto from = std::chrono::steady_clock::now();
         ok = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, d.cache, 1, &create, nullptr,
                                             &t.pipeline) == VK_SUCCESS &&
              d.GetRayTracingShaderGroupHandlesKHR(device, t.pipeline, 0, 3, sizeof(handles), handles) == VK_SUCCESS &&
              make_buffer(d, 2 * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true, t.records, &data);
         d.DestroyShaderModule(device, raygen, nullptr);
-        if (ok && (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT)) {
+        if (ok) {
+            const std::chrono::duration<double> took = std::chrono::steady_clock::now() - from;
+            const bool said = feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            const bool hit = said && (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+            uint64_t print = 1469598103934665603ull;  // FNV-1a, to compare one shader between runs
+            for (const uint32_t word : job.code) print = (print ^ word) * 1099511628211ull;
             std::lock_guard<std::mutex> guard(g_lock);
-            d.reused++;
+            if (hit) d.reused++;
+            d.log("driver ray tracing: shader %016llx ready in %.2f s, from the saved file: %s",
+                  (unsigned long long)print, took.count(), !said ? "driver did not say" : hit ? "yes" : "no");
         }
     }
 
@@ -792,6 +800,14 @@ void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCr
         }
     }
     build(*d, *job);
+    // No background worker saves this one.
+    bool fresh;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        fresh = d->made > d->saved;
+        if (fresh) d->saved = d->made;
+    }
+    if (fresh) save_cache(*d);
 }
 
 PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunction below) {

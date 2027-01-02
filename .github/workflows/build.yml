@@ -39,6 +39,7 @@ jobs:
           copy scripts/run_test.bat out/
           copy scripts/run_bench.bat out/
           copy scripts/run_dx12_test.bat out/
+          copy scripts/run_saved_test.bat out/
           copy scripts/run_game.bat out/
           copy scripts/run_vulkan.bat out/
           copy scripts/PLAY.bat out/
