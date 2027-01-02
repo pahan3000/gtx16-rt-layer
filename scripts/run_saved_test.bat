@@ -38,5 +38,5 @@ dx12\gtx16_dx12test.exe > logs\saved_run%1.txt 2>&1
 echo.
 echo ---- Run %1 ----
 type logs\saved_run%1.txt
-findstr /c:"saved" logs\saved_run%1.log || echo No shader went through NVIDIA's ray tracing.
+findstr /c:"saved" /c:"compiling" logs\saved_run%1.log || echo No shader went through NVIDIA's ray tracing.
 exit /b

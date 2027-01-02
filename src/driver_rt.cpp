@@ -1,5 +1,11 @@
 #include "driver_rt.h"
 #include "scenes.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "rt_spv.h"
 #include "stable.h"
 
@@ -120,6 +126,8 @@ struct Device {
 };
 
 const unsigned kWorkers = 2;  // leaves most of the processor to the program
+// The device lets us ask for a pipeline only if it needs no compiling.
+std::atomic<bool> g_can_ask{false};
 
 std::mutex g_lock;  // protects everything below
 std::condition_variable g_idle;  // a worker ended
@@ -578,21 +586,32 @@ void build(Device &d, Job &job) {
                                                    nullptr, &feedback, 4, each};
         flags.pNext = &asked;
         const auto from = std::chrono::steady_clock::now();
-        ok = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, d.cache, 1, &create, nullptr,
-                                            &t.pipeline) == VK_SUCCESS &&
+        // First only if it needs no compiling: this tells whether saving shaders works.
+        const bool asks = g_can_ask;
+        bool stored = false;
+        VkResult result = VK_PIPELINE_COMPILE_REQUIRED;
+        if (asks) {
+            flags.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            result = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, d.cache, 1, &create, nullptr,
+                                                    &t.pipeline);
+            flags.flags &= ~VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            stored = result == VK_SUCCESS;
+        }
+        if (result != VK_SUCCESS)
+            result = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, d.cache, 1, &create, nullptr,
+                                                    &t.pipeline);
+        ok = result == VK_SUCCESS &&
              d.GetRayTracingShaderGroupHandlesKHR(device, t.pipeline, 0, 3, sizeof(handles), handles) == VK_SUCCESS &&
              make_buffer(d, 2 * kRecordSize, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true, t.records, &data);
         d.DestroyShaderModule(device, raygen, nullptr);
         if (ok) {
             const std::chrono::duration<double> took = std::chrono::steady_clock::now() - from;
-            const bool said = feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
-            const bool hit = said && (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
             uint64_t print = 1469598103934665603ull;  // FNV-1a, to compare one shader between runs
             for (const uint32_t word : job.code) print = (print ^ word) * 1099511628211ull;
             std::lock_guard<std::mutex> guard(g_lock);
-            if (hit) d.reused++;
-            d.log("driver ray tracing: shader %016llx ready in %.2f s, from the saved file: %s",
-                  (unsigned long long)print, took.count(), !said ? "driver did not say" : hit ? "yes" : "no");
+            if (stored) d.reused++;
+            d.log("driver ray tracing: shader %016llx ready in %.2f s, without compiling: %s",
+                  (unsigned long long)print, took.count(), !asks ? "not asked" : stored ? "yes" : "no");
         }
     }
 
@@ -632,6 +651,10 @@ void build(Device &d, Job &job) {
 }
 
 void work(Device &d) {
+#ifdef _WIN32
+    // The game gets the processor first, so building shaders disturbs it less.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     std::unique_lock<std::mutex> lock(g_lock);
     while (!d.stopping && !d.queue.empty()) {
         const std::unique_ptr<Job> job = std::move(d.queue.front());
@@ -654,7 +677,7 @@ void work(Device &d) {
     }
     if (--d.workers == 0 && !d.stopping)
         d.log("driver ray tracing: background done, %u pipelines ready after %.1f s, %llu dispatches did not wait, "
-              "shader fingerprint %llx, %u came ready from the saved file, %.1f s of building",
+              "shader fingerprint %llx, %u needed no compiling, %.1f s of building",
               d.made, std::chrono::duration<double>(std::chrono::steady_clock::now() - d.since).count(), d.early,
               (unsigned long long)d.print, d.reused, d.busy);
     g_idle.notify_all();
@@ -665,6 +688,14 @@ bool drv_features(const VkDeviceCreateInfo &info) {
     const char *on = std::getenv("GTX16_DRIVER_RT");
     const char *skip = std::getenv("GTX16_SKIP_DRIVER");  // the driver then has no scene to search
     if ((on && *on == '0') || (skip && *skip == '1')) return false;
+    g_can_ask = false;
+    for (auto *s = (VkBaseOutStructure *)info.pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            g_can_ask = ((VkPhysicalDeviceVulkan13Features *)s)->pipelineCreationCacheControl == VK_TRUE;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES) {
+            g_can_ask = ((VkPhysicalDevicePipelineCreationCacheControlFeatures *)s)->pipelineCreationCacheControl == VK_TRUE;
+        }
+    }
     for (auto *s = (VkBaseOutStructure *)info.pNext; s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR) {
             auto *f = (VkPhysicalDeviceRayTracingPipelineFeaturesKHR *)s;

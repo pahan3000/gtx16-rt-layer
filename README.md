@@ -13,7 +13,7 @@ The goal is to emulate `VK_KHR_ray_query` in shader code on GTX 16 cards
 ## Saved shaders test
 
 Double-click **run_saved_test.bat** in the `out` folder. It runs the small DirectX 12 test twice
-and shows whether the second run reused the saved shaders. It does not touch the game's saved
+and shows whether the second run needed no compiling (`without compiling: yes`). It does not touch the game's saved
 file. Then send back `logs.zip`.
 
 ## F8 key
