@@ -39,5 +39,6 @@ for src in out/*.comp out/*.frag out/*.vert out/*.rgen out/*.rchit; do
         esac
     done
 done
+g++ -std=c++17 -O1 scenes.cpp -o out/scenes && out/scenes || fail=1
 echo "$count checks done"
 exit $fail

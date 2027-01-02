@@ -1,4 +1,5 @@
 #include "driver_rt.h"
+#include "scenes.h"
 #include "rt_spv.h"
 #include "stable.h"
 
@@ -23,7 +24,7 @@ namespace {
 const uint32_t kRecords = 65536, kRecordSize = 64;
 const uint32_t kSlots = 4096;  // indirect sizes: used in turn
 // Without our own scene, a small table laid out like the end of our scene buffer: the mark of
-// the scene built last, 4 entries (address, mark) of which we use one, then the heap's address.
+// the main scene, 4 entries (address, mark), then the heap's address.
 const uint32_t kTableBytes = 5 * 16, kHeapBytes = 16;
 
 #define CALLS(X) \
@@ -88,7 +89,7 @@ struct Device {
     PFN_vkCreateBuffer create_buffer = nullptr;
     PFN_vkCmdBindResourceHeapEXT bind_heap = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR build = nullptr;
-    uint32_t objects = 0;  // in the largest scene the program has built
+    SceneList scenes;      // what the program built, as written to the table
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
 
@@ -293,8 +294,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindResourceHeapEXT(VkCommandBuffer cmd, const VkB
     barrier(d, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 }
 
-// Remembers the program's scene: the top level structure with the most objects (small extra
-// scenes do not replace it).
+// Remembers the program's scenes, so each ray searches the one its shader asks for.
 VKAPI_ATTR void VKAPI_CALL CmdBuildAccelerationStructuresKHR(
     VkCommandBuffer cmd, uint32_t count, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
     const VkAccelerationStructureBuildRangeInfoKHR *const *ranges) {
@@ -306,14 +306,20 @@ VKAPI_ATTR void VKAPI_CALL CmdBuildAccelerationStructuresKHR(
         if (infos[i].type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR || !infos[i].geometryCount)
             continue;
         const uint32_t objects = ranges[i][0].primitiveCount;
-        if (!objects || objects < d.objects / 2) continue;
-        if (!d.objects) d.log("driver ray tracing: found the program's scene, %u objects", objects);
-        if (objects > d.objects) d.objects = objects;
         VkAccelerationStructureDeviceAddressInfoKHR where{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr,
             infos[i].dstAccelerationStructure};
         const uint64_t address = d.GetAccelerationStructureDeviceAddressKHR(d.handle, &where);
-        const uint32_t table[8] = {1, 0, 0, 0, uint32_t(address), uint32_t(address >> 32), 1, 0};
+        if (!address) continue;
+        const bool had_main = d.scenes.main >= 0;
+        const bool another = d.scenes.add(address, objects);
+        if (!had_main && d.scenes.main >= 0)
+            d.log("driver ray tracing: found the program's scene, %u objects", objects);
+        if (another)
+            d.log("driver ray tracing: scenes kept now: %d (the new one has %u objects)", d.scenes.count(), objects);
+        uint32_t table[SceneList::kWords];
+        static_assert(sizeof(table) == kTableBytes, "the table of scenes");
+        d.scenes.table(table);
         barrier(d, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         d.CmdUpdateBuffer(cmd, d.heap.buffer, 0, sizeof(table), table);
         barrier(d, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
