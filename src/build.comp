@@ -22,6 +22,10 @@ layout(push_constant) uniform Push {
 const uint kObjects = 128u, kPlaced = kObjects + 16384u * 16u, kStore = kPlaced + 65536u * 16u;
 const uint kSortAt = kStore + 1572864u * 48u;  // (key, triangle) for every triangle of the scene
 const uint kMaxScene = 1572864u, kLeaf = 1u;  // as in capture.cpp
+// Behind the keys: what joining the groups needs (see below). Offsets as in capture.cpp.
+const uint kTreeAt = kSortAt + kMaxScene * 8u;
+const uint kSumsAt = kTreeAt + 64u, kCountsAt = kSumsAt + 192u * 4u, kNearAt = kCountsAt + 12288u * 4u;
+const uint kRounds = 46u, kReach = 8u, kBlock = 128u, kNone = 0xffffffffu;
 
 uvec2 at(uvec2 address, uint bytes) {
     uint carry;
@@ -241,7 +245,7 @@ void place_triangle(uint me) {
                                            float(m.w[13] & 0xffffffu), float(geometry >> 1u));
 }
 
-// The tree: leaf j holds triangle j, in sorted order (kLeaf is 1: two shared a box badly when
+// The previous tree (GTX16_OLD_TREE=1): leaf j holds triangle j, in sorted order (kLeaf is 1: two shared a box badly when
 // one was large and one small). Above the
 // leaves is a radix tree (Karras 2012): each node splits its leaves where the highest bit of
 // their keys changes, which is a border in space. With L leaves, nodes 0 to L - 2 are the
@@ -258,24 +262,33 @@ int shared_bits(int a, int b, int leaves) {
     return 63 - findMSB(uint(a ^ b));  // equal keys: the leaf numbers decide
 }
 
+// Leaf number j, which is node L - 1 + j.
+void make_leaf(uint j) {
+    Records sizes = Records(push.work);
+    uint total = sizes.v[0].w, nodes = sizes.v[1].w;
+    uint first = j * kLeaf, count = min(kLeaf, total - first);
+    uint me = (total + kLeaf - 1u) / kLeaf - 1u + j;
+    uint corners = 1u + nodes * 2u;
+    Vectors scene = Vectors(push.scene);
+    vec3 lo = vec3(1e30), hi = vec3(-1e30);
+    for (uint t = first; t < first + count; t++)
+        for (uint k = 0u; k < 3u; k++) {
+            lo = min(lo, scene.v[corners + t * 4u + k].xyz);
+            hi = max(hi, scene.v[corners + t * 4u + k].xyz);
+        }
+    vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
+    scene.v[1u + me * 2u] = vec4(lo - extra, float(first));  // as in capture.cpp
+    scene.v[2u + me * 2u] = vec4(hi + extra, float(count));
+}
+
 void make_node(uint me) {
     Records sizes = Records(push.work);
     uint total = sizes.v[0].w, nodes = sizes.v[1].w;
     if (me >= nodes) return;
     Vectors scene = Vectors(push.scene);
     int leaves = int((total + kLeaf - 1u) / kLeaf), i = int(me);
-    if (i >= leaves - 1) {  // a leaf
-        uint first = uint(i - (leaves - 1)) * kLeaf, count = min(kLeaf, total - first);
-        uint corners = 1u + nodes * 2u;
-        vec3 lo = vec3(1e30), hi = vec3(-1e30);
-        for (uint t = first; t < first + count; t++)
-            for (uint k = 0u; k < 3u; k++) {
-                lo = min(lo, scene.v[corners + t * 4u + k].xyz);
-                hi = max(hi, scene.v[corners + t * 4u + k].xyz);
-            }
-        vec3 extra = 1e-4 * max(vec3(1.0), max(-lo, hi));  // a little larger, so flat boxes count
-        scene.v[1u + me * 2u] = vec4(lo - extra, float(first));  // as in capture.cpp
-        scene.v[2u + me * 2u] = vec4(hi + extra, float(count));
+    if (i >= leaves - 1) {
+        make_leaf(uint(i - (leaves - 1)));
         return;
     }
     // Which way the node's leaves go from leaf i, and how far.
@@ -369,6 +382,159 @@ void node_box(uint me) {
     scene.v[2u + me * 2u].xyz = hi;
 }
 
+// The other way to build the tree (PLOC), which gives smaller boxes. It starts with a list
+// of all leaves in sorted order. In each round every group looks at its kReach neighbours on
+// each side for the one that gives the smallest shared box, and two groups that choose each
+// other become one node. The list is then closed up again, keeping its order. A round adds at
+// most one level, so the tree is never deeper than kRounds, which fits trace.comp's stack.
+// The list is where the keys were (they are not needed any more), with a second copy
+// behind it. Inner nodes are numbered from the end, so the last one made is 0, the top.
+
+Words list_in() { return Words(at(push.work, kSortAt)); }
+Atoms list_out() { return Atoms(at(push.work, kSortAt + kMaxScene * 4u)); }
+
+// The state: groups left, next free inner node. Then the work sizes of the next passes:
+// one thread per group, per block of the list, per 64 blocks.
+void set_sizes(uint count) {
+    Records state = Records(at(push.work, kTreeAt));
+    uint blocks = count > 1u ? (count + kBlock - 1u) / kBlock : 0u;
+    state.v[1] = uvec4(count > 1u ? (count + 63u) / 64u : 0u, 1u, 1u, 0u);
+    state.v[2] = uvec4((blocks + 63u) / 64u, 1u, 1u, 0u);
+    state.v[3] = uvec4(((blocks + 63u) / 64u + 63u) / 64u, 1u, 1u, 0u);
+}
+
+void first_leaf(uint me) {
+    Records sizes = Records(push.work);
+    uint total = sizes.v[0].w;
+    if (me >= total) return;
+    make_leaf(me);
+    Atoms(at(push.work, kSortAt)).a[me] = total - 1u + me;
+}
+
+void start_rounds() {
+    uint total = Records(push.work).v[0].w;
+    Records(at(push.work, kTreeAt)).v[0] = uvec4(total, total > 0u ? total - 1u : 0u, 0u, 0u);
+    set_sizes(total);
+}
+
+void find_nearest(uint me) {
+    uint count = Records(at(push.work, kTreeAt)).v[0].x;
+    if (me >= count || count < 2u) return;
+    uint best = kNone;
+    // Out of rounds soon: pair the groups by their place in the list, which halves them.
+    if (uint(findMSB(count - 1u)) + 1u >= kRounds - push.objects) {
+        if ((me ^ 1u) < count) best = me ^ 1u;
+    } else {
+        Vectors scene = Vectors(push.scene);
+        Words list = list_in();
+        uint mine = list.w[me];
+        vec3 lo = scene.v[1u + mine * 2u].xyz, hi = scene.v[2u + mine * 2u].xyz;
+        float least = 0.0;
+        uint last = min(me + kReach, count - 1u);
+        for (uint other = me - min(me, kReach); other <= last; other++) {
+            if (other == me) continue;
+            uint node = list.w[other];
+            vec3 d = max(hi, scene.v[2u + node * 2u].xyz) - min(lo, scene.v[1u + node * 2u].xyz);
+            float area = d.x * d.y + d.y * d.z + d.z * d.x;
+            if (!(area < 3e38)) area = 3e38;  // also not a number
+            // Equal areas: the smaller me ^ other, so that equal boxes still pair up well.
+            // Both sides see the same order, so at least one pair chooses each other.
+            if (best == kNone || area < least || (area == least && (me ^ other) < (me ^ best))) {
+                best = other;
+                least = area;
+            }
+        }
+    }
+    Atoms(at(push.work, kNearAt)).a[me] = best;
+}
+
+void join_pair(uint me) {
+    Records state = Records(at(push.work, kTreeAt));
+    uint count = state.v[0].x;
+    if (me >= count || count < 2u) return;
+    Words near = Words(at(push.work, kNearAt));
+    Words list = list_in();
+    uint other = near.w[me], result = list.w[me];
+    if (other != kNone && near.w[other] == me) {
+        if (me > other) result = kNone;  // taken by the partner
+        else {
+            uint node = atomicAdd(Atoms(at(push.work, kTreeAt)).a[1], kNone) - 1u;  // one down
+            uint left = result, right = list.w[other];
+            Vectors scene = Vectors(push.scene);
+            vec3 lo = min(scene.v[1u + left * 2u].xyz, scene.v[1u + right * 2u].xyz);
+            vec3 hi = max(scene.v[2u + left * 2u].xyz, scene.v[2u + right * 2u].xyz);
+            scene.v[1u + node * 2u] = vec4(lo, float(left));  // as make_node writes them
+            scene.v[2u + node * 2u] = vec4(hi, -float(right));
+            result = node;
+        }
+    }
+    list_out().a[me] = result;
+}
+
+// Closing up the list: how many stay in each block, then in each 64 blocks, then where
+// each 64 blocks start, then the move.
+void count_block(uint block) {
+    uint count = Records(at(push.work, kTreeAt)).v[0].x;
+    if (count < 2u || block * kBlock >= count) return;
+    Atoms from = list_out();
+    uint kept = 0u;
+    for (uint i = block * kBlock; i < min((block + 1u) * kBlock, count); i++)
+        if (from.a[i] != kNone) kept++;
+    Atoms(at(push.work, kCountsAt)).a[block] = kept;
+}
+
+void sum_blocks(uint group) {
+    uint count = Records(at(push.work, kTreeAt)).v[0].x;
+    uint blocks = (count + kBlock - 1u) / kBlock;
+    if (count < 2u || group * 64u >= blocks) return;
+    Words counts = Words(at(push.work, kCountsAt));
+    uint sum = 0u;
+    for (uint b = group * 64u; b < min(group * 64u + 64u, blocks); b++) sum += counts.w[b];
+    Atoms(at(push.work, kSumsAt)).a[group] = sum;
+}
+
+void sum_groups() {
+    Records state = Records(at(push.work, kTreeAt));
+    uint count = state.v[0].x;
+    if (count < 2u) return;  // done: the sizes are already 0
+    uint groups = ((count + kBlock - 1u) / kBlock + 63u) / 64u, total = 0u;
+    Atoms sums = Atoms(at(push.work, kSumsAt));
+    for (uint g = 0u; g < groups; g++) {
+        uint sum = sums.a[g];
+        sums.a[g] = total;
+        total += sum;
+    }
+    state.v[0].z = count;  // the move still needs the old count
+    state.v[0].w = total;
+    // The sizes for the next round. The move after this pass uses the block size.
+    uint blocks = (count + kBlock - 1u) / kBlock;
+    state.v[1] = uvec4(total > 1u ? (total + 63u) / 64u : 0u, 1u, 1u, 0u);
+    state.v[2] = uvec4((blocks + 63u) / 64u, 1u, 1u, 0u);
+}
+
+void move_block(uint block) {
+    Records state = Records(at(push.work, kTreeAt));
+    uint count = state.v[0].z;
+    if (state.v[0].x < 2u || block * kBlock >= count) return;
+    Words counts = Words(at(push.work, kCountsAt));
+    uint to = Words(at(push.work, kSumsAt)).w[block / 64u];
+    for (uint b = block & ~63u; b < block; b++) to += counts.w[b];
+    Atoms from = list_out();
+    Atoms list = Atoms(at(push.work, kSortAt));
+    for (uint i = block * kBlock; i < min((block + 1u) * kBlock, count); i++) {
+        uint value = from.a[i];
+        if (value != kNone) list.a[to++] = value;
+    }
+}
+
+// After the move: the new count, and the work sizes that go with it.
+void next_round() {
+    Records state = Records(at(push.work, kTreeAt));
+    if (state.v[0].x < 2u) return;
+    state.v[0].x = state.v[0].w;
+    set_sizes(state.v[0].w);
+}
+
 void main() {
     uint me = gl_GlobalInvocationID.x;
     if (push.step == 0u) { if (me < push.count) keep_triangle(me); }
@@ -379,5 +545,14 @@ void main() {
     else if (push.step == 5u) group_boxes(me);
     else if (push.step == 8u) node_box(me);
     else if (push.step == 6u) grow_bounds(me);
+    else if (push.step == 9u) first_leaf(me);
+    else if (push.step == 10u) { if (me == 0u) start_rounds(); }
+    else if (push.step == 11u) find_nearest(me);
+    else if (push.step == 12u) join_pair(me);
+    else if (push.step == 13u) count_block(me);
+    else if (push.step == 14u) sum_blocks(me);
+    else if (push.step == 15u) { if (me == 0u) sum_groups(); }
+    else if (push.step == 16u) move_block(me);
+    else if (push.step == 17u) { if (me == 0u) next_round(); }
     else make_key(me);
 }

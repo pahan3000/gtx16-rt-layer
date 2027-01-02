@@ -125,7 +125,10 @@ $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
 $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
 # Crash test: with no hits the program's scene is not traced at all.
 $mode = ''
-if (-not $easy) { $mode = Read-Host 'Press Enter to play, or type CRASH (play with crash tracking), OURS (our ray search, not NVIDIA''s), FULL (also build the old scene), MISS or HIT' }
+if (-not $easy) { $mode = Read-Host 'Press Enter to play, or type CRASH (play with crash tracking), OURS (our ray search, not NVIDIA''s), OLDTREE (OURS with the previous tree), FULL (also build the old scene), MISS or HIT' }
+# OLDTREE: OURS with the previous way of building the tree, to compare the two.
+$env:GTX16_OLD_TREE = if ($mode -eq 'OLDTREE') { '1' } else { '0' }
+if ($mode -eq 'OLDTREE') { $mode = 'OURS' }
 # Crash tracking costs some speed, so it is only on when asked for.
 $crash = $mode -eq 'CRASH'
 $env:GTX16_CRUMBS = if ($crash) { '1' } else { '0' }
