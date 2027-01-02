@@ -125,17 +125,17 @@ $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
 $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
 # Crash test: with no hits the program's scene is not traced at all.
 $mode = ''
-if (-not $easy) { $mode = Read-Host 'Press Enter to play, or type CRASH (play with crash tracking), FULL (also build the old scene), MISS or HIT' }
+if (-not $easy) { $mode = Read-Host 'Press Enter to play, or type CRASH (play with crash tracking), OURS (our ray search, not NVIDIA''s), FULL (also build the old scene), MISS or HIT' }
 # Crash tracking costs some speed, so it is only on when asked for.
 $crash = $mode -eq 'CRASH'
 $env:GTX16_CRUMBS = if ($crash) { '1' } else { '0' }
 $miss = $mode -eq 'MISS'
 $env:GTX16_HIT = if ($mode -eq 'HIT') { '1' } else { '0' }
 $env:GTX16_TRIANGLE = if ($miss) { '0' } else { '1' }
-$low = $mode -ne 'FULL' -and $mode -ne 'HIT' -and $mode -ne 'MISS'
+$low = $mode -ne 'OURS' -and $mode -ne 'FULL' -and $mode -ne 'HIT' -and $mode -ne 'MISS'
 $env:GTX16_NO_OWN_SCENE = if ($low) { '1' } else { '0' }
-# MISS and HIT change the answers of our own search only, so NVIDIA's is off for them.
-$env:GTX16_DRIVER_RT = if ($mode -eq 'HIT' -or $mode -eq 'MISS') { '0' } else { '1' }
+# OURS: to compare speed. MISS and HIT change our own search only. NVIDIA's is off for all three.
+$env:GTX16_DRIVER_RT = if ($mode -eq 'OURS' -or $mode -eq 'HIT' -or $mode -eq 'MISS') { '0' } else { '1' }
 $env:GTX16_TIMES = '1'  # report GPU BVH stage timings after each submission
 # DXVK shows NVIDIA cards as AMD by default, and games then pick shaders this card cannot run.
 # Also with Easy Anti-Cheat: it only changes the card name that DXVK reports.
@@ -223,7 +223,7 @@ if (Test-Path -LiteralPath $log) {
     $failed = 1
     Write-Host 'The layer was NOT loaded.'
 }
-"game: $(Split-Path -Leaf $game)`r`nvulkan: $vulkan`r`noptions: $options`r`nrays miss: $miss`r`nrays hit: $($mode -eq 'HIT')`r`nlow: $low" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
+"game: $(Split-Path -Leaf $game)`r`nvulkan: $vulkan`r`noptions: $options`r`nrays miss: $miss`r`nrays hit: $($mode -eq 'HIT')`r`nlow: $low`r`nmode: $mode" | Set-Content -LiteralPath (Join-Path $logs 'game.txt')
 # What Windows noted about the graphics driver during this run.
 $events = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $began } -ErrorAction SilentlyContinue |
     Where-Object { $_.ProviderName -match '^(nvlddmkm|Display)$' } |
