@@ -112,10 +112,10 @@ Hit gtx16_hit(uvec2 where, uint c, vec3 tuv, float side, float w) {
     return found;
 }
 
-// Where the ray goes into the box of node n, or 1e31 if it misses it.
-float gtx16_enter(uvec2 where, uint n, vec3 origin, vec3 inv, float tmin, float limit) {
-    vec3 t0 = (scene.v[1u + n * 2u].xyz - origin) * inv;
-    vec3 t1 = (scene.v[2u + n * 2u].xyz - origin) * inv;
+// Where the ray goes into a box, or 1e31 if it misses it.
+float gtx16_enter(vec3 lo, vec3 hi, vec3 origin, vec3 inv, float tmin, float limit) {
+    vec3 t0 = (lo - origin) * inv;
+    vec3 t1 = (hi - origin) * inv;
     vec3 near = min(t0, t1);
     vec3 far = max(t0, t1);
     float enter = max(max(near.x, near.y), max(near.z, tmin));
@@ -161,6 +161,9 @@ bool gtx16_proceed(inout Query q) {
     uint hit = 0u;
     bool seen = false;
     float side = 0.0;
+    // The nearer child of the last node, if it is to be searched next. Never set when a call ends.
+    vec4 lo = vec4(0.0), hi = vec4(0.0);
+    bool near_kept = false;
     while (true) {
         while (next < end) {  // the triangles of the leaf
             uint c = corners + next++ * 4u;
@@ -200,36 +203,38 @@ bool gtx16_proceed(inout Query q) {
                 next = end;
             }
         }
-        if (seen || top == 0u || steps++ >= kMaxSteps) break;
-        uint n = stack[--top];
-        vec4 lo = scene.v[1u + n * 2u];
-        vec4 hi = scene.v[2u + n * 2u];
-        vec3 t0 = (lo.xyz - origin) * inv;
-        vec3 t1 = (hi.xyz - origin) * inv;
-        vec3 near = min(t0, t1);
-        vec3 far = max(t0, t1);
-        float enter = max(max(near.x, near.y), max(near.z, tmin));
-        float leave = min(min(far.x, far.y), min(far.z, limit));
-        if (enter > leave) continue;  // the ray misses this box
+        if (seen || (!near_kept && top == 0u) || steps++ >= kMaxSteps) break;
+        if (!near_kept) {  // take a node from the stack
+            uint n = stack[--top];
+            lo = scene.v[1u + n * 2u];
+            hi = scene.v[2u + n * 2u];
+            // Its box again: a hit found since it was put there may be closer.
+            if (gtx16_enter(lo.xyz, hi.xyz, origin, inv, tmin, limit) == 1e31) continue;
+        }
+        near_kept = false;
         uint first = uint(lo.w);
         if (hi.w < 0.0) {  // not a leaf: look at both children
             // No room on the stack: leave them out.
             uint a = first, b = uint(-hi.w);
             if (a >= nodes || b >= nodes || top > 46u) continue;
-            // The nearer child goes on top, so it is searched first. A hit in it
-            // often means the farther one does not need to be searched at all.
-            float ta = gtx16_enter(where, a, origin, inv, tmin, limit);
-            float tb = gtx16_enter(where, b, origin, inv, tmin, limit);
+            vec4 alo = scene.v[1u + a * 2u], ahi = scene.v[2u + a * 2u];
+            vec4 blo = scene.v[1u + b * 2u], bhi = scene.v[2u + b * 2u];
+            float ta = gtx16_enter(alo.xyz, ahi.xyz, origin, inv, tmin, limit);
+            float tb = gtx16_enter(blo.xyz, bhi.xyz, origin, inv, tmin, limit);
+            // The nearer child is searched first, straight away: its box is already read. A hit
+            // in it often means the farther one does not need to be searched at all.
             if (tb < ta) {
-                uint other = a;
-                a = b;
-                b = other;
-                float swap = ta;
-                ta = tb;
-                tb = swap;
+                b = a;
+                lo = blo;
+                hi = bhi;
+                if (ta < 1e31) stack[top++] = b;
+                near_kept = true;
+            } else if (ta < 1e31) {
+                if (tb < 1e31) stack[top++] = b;
+                lo = alo;
+                hi = ahi;
+                near_kept = true;
             }
-            if (tb < 1e31) stack[top++] = b;
-            if (ta < 1e31) stack[top++] = a;
             continue;
         }
         uint count = uint(hi.w);
