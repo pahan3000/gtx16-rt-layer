@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The layer now keeps the compiled ray tracing shaders itself (folder `gtx16_shaders`), if the driver supports it.
 - Quake II RTX: in the normal mode the layer now steps aside and the game uses its own ray tracing.
 
 ## 0.2.0

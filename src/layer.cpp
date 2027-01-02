@@ -880,6 +880,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const VkDevice
     }
 
     const bool driver = fake && triangle_mode() && drv_features(changed);
+    std::vector<const char *> with_saving;
+    if (driver) drv_save_features(changed, exts, with_saving);
     // First step towards NVIDIA's search for games that only ask for ray query (native Vulkan
     // games): turn ray tracing pipelines on for them. Nothing uses it yet.
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR pipelines{

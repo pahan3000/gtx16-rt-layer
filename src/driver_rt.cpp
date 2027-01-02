@@ -25,6 +25,7 @@
 #include <vector>
 
 #ifdef VK_EXT_descriptor_heap
+#include "shader_store.h"
 namespace {
 // One hit record for each shader table offset an object can have (64 bytes each).
 const uint32_t kRecords = 65536, kRecordSize = 64;
@@ -113,6 +114,10 @@ struct Device {
     VkPipelineCache cache = VK_NULL_HANDLE;
     unsigned saved = 0, reused = 0;  // made when last saved; how many the cache had
     double busy = 0;               // seconds the driver spent building them
+#ifdef VK_KHR_pipeline_binary
+    ShaderStore store;
+    bool own_save = false;
+#endif
     // Making them in the background.
     std::deque<std::unique_ptr<Job>> queue;
     std::unordered_map<VkPipeline, uint64_t> pending;  // not ready yet: the job's id
@@ -128,6 +133,7 @@ struct Device {
 const unsigned kWorkers = 2;  // leaves most of the processor to the program
 // The device lets us ask for a pipeline only if it needs no compiling.
 std::atomic<bool> g_can_ask{false};
+std::atomic<bool> g_binaries{false};  // VK_KHR_pipeline_binary is on
 
 std::mutex g_lock;  // protects everything below
 std::condition_variable g_idle;  // a worker ended
@@ -587,10 +593,16 @@ void build(Device &d, Job &job) {
         flags.pNext = &asked;
         const auto from = std::chrono::steady_clock::now();
         // First only if it needs no compiling: this tells whether saving shaders works.
-        const bool asks = g_can_ask;
+        bool asks = g_can_ask;
         bool stored = false;
         VkResult result = VK_PIPELINE_COMPILE_REQUIRED;
-        if (asks) {
+#ifdef VK_KHR_pipeline_binary
+        if (d.own_save && store_pipeline(d.store, create, t.pipeline, stored)) {
+            result = VK_SUCCESS;
+            asks = true;  // we know whether it was compiled
+        }
+#endif
+        if (result != VK_SUCCESS && asks) {
             flags.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             result = d.CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, d.cache, 1, &create, nullptr,
                                                     &t.pipeline);
@@ -706,6 +718,35 @@ bool drv_features(const VkDeviceCreateInfo &info) {
     return false;
 }
 
+void drv_save_features(VkDeviceCreateInfo &info, const std::vector<VkExtensionProperties> &has,
+                       std::vector<const char *> &names) {
+    g_binaries = false;
+#ifdef VK_KHR_pipeline_binary
+    const char *on = std::getenv("GTX16_OWN_SAVE");
+    bool card = false;
+    for (const auto &e : has) card |= !std::strcmp(e.extensionName, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+    if ((on && *on == '0') || !card) return;
+    static VkPhysicalDevicePipelineBinaryFeaturesKHR feature;
+    for (auto *s = (VkBaseOutStructure *)info.pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR) {
+            g_binaries = ((VkPhysicalDevicePipelineBinaryFeaturesKHR *)s)->pipelineBinaries == VK_TRUE;
+            return;  // the program set it up itself
+        }
+    names.assign(info.ppEnabledExtensionNames, info.ppEnabledExtensionNames + info.enabledExtensionCount);
+    for (const char *want : {VK_KHR_MAINTENANCE_5_EXTENSION_NAME, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME}) {
+        bool listed = false, offered = false;
+        for (const char *n : names) listed |= !std::strcmp(n, want);
+        for (const auto &e : has) offered |= !std::strcmp(e.extensionName, want);
+        if (!listed && offered) names.push_back(want);
+    }
+    info.enabledExtensionCount = (uint32_t)names.size();
+    info.ppEnabledExtensionNames = names.data();
+    feature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR, (void *)info.pNext, VK_TRUE};
+    info.pNext = &feature;
+    g_binaries = true;
+#endif
+}
+
 void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
                 const VkPhysicalDeviceMemoryProperties &memory, DriverLog log) {
     Device d;
@@ -743,6 +784,14 @@ void drv_device(VkDevice device, VkPhysicalDevice, PFN_vkGetDeviceProcAddr gdpa,
     }
     log("driver ray tracing: on");
     load_cache(d);
+#ifdef VK_KHR_pipeline_binary
+    if (g_binaries) {
+        std::string folder = cache_file();
+        folder.replace(folder.rfind('/') + 1, std::string::npos, "gtx16_shaders");
+        d.own_save = store_open(d.store, device, gdpa, folder);
+    }
+    log("driver ray tracing: shaders saved %s", d.own_save ? "by the layer" : "in the driver's pipeline cache");
+#endif
     std::lock_guard<std::mutex> guard(g_lock);
     g_devices[key(device)] = std::move(d);
 }
@@ -888,6 +937,7 @@ void drv_report() {
 }
 #else  // old Vulkan headers: this path is left out
 bool drv_features(const VkDeviceCreateInfo &) { return false; }
+void drv_save_features(VkDeviceCreateInfo &, const std::vector<VkExtensionProperties> &, std::vector<const char *> &) {}
 void drv_device(VkDevice, VkPhysicalDevice, PFN_vkGetDeviceProcAddr, const VkPhysicalDeviceMemoryProperties &, DriverLog) {}
 uint64_t drv_heap_slot(VkDevice) { return 0; }
 void drv_destroy(VkDevice) {}

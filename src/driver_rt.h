@@ -28,5 +28,9 @@ bool drv_on(VkDevice device);
 // code: already made by make_raygen.
 void drv_pipeline(VkDevice device, VkPipeline compute, const VkComputePipelineCreateInfo &info,
                   const std::vector<uint32_t> &code, const uint32_t size[3]);
+// After drv_features said yes: also turns on VK_KHR_pipeline_binary, if the card has it, so the
+// compiled shaders can be kept in our own files. GTX16_OWN_SAVE=0 turns it off.
+void drv_save_features(VkDeviceCreateInfo &info, const std::vector<VkExtensionProperties> &has,
+                       std::vector<const char *> &names);
 PFN_vkVoidFunction drv_hook(VkDevice device, const char *name, PFN_vkVoidFunction below);
 void drv_report();
