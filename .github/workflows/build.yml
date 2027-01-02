@@ -37,6 +37,7 @@ jobs:
           copy build/Release/gtx16_layer.json out/
           copy build/Release/gtx16_test.exe out/
           copy scripts/run_test.bat out/
+          copy scripts/run_bench.bat out/
           copy scripts/run_dx12_test.bat out/
           copy scripts/run_game.bat out/
           copy scripts/run_vulkan.bat out/

@@ -2,6 +2,7 @@
 // triangles each) per object, and 262144 rays. With layers, the wall is placed that many times,
 // one behind the other, and rays have to go through see-through triangles to the last one. Included by test.cpp, which has make_input and fail.
 #pragma once
+#include "bench_driver.h"
 #include "bench_shader.h"
 #include "leaves_shader.h"
 
@@ -176,6 +177,16 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     write.pBufferInfo = &buffer_info;
     vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    // The scene itself too: our search does not need it, the driver's does.
+    VkWriteDescriptorSetAccelerationStructureKHR scene_info{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+    scene_info.accelerationStructureCount = 1;
+    scene_info.pAccelerationStructures = &objects[kObjects];
+    VkWriteDescriptorSet scene_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &scene_info};
+    scene_write.dstSet = set;
+    scene_write.descriptorCount = 1;
+    scene_write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    vkUpdateDescriptorSets(device, 1, &scene_write, 0, nullptr);
 
     VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -228,7 +239,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     vkGetDeviceQueue(device, family, 0, &queue);
     double best_build = 1e30, best_rays = 1e30;
     uint32_t hits = 0;
-    for (int frame = 0; frame < 3; frame++) {
+    for (int frame = 0; frame < 10; frame++) {
         for (uint32_t i = 0; i < kRays; i++) result[i] = -1.0f;
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
@@ -258,6 +269,20 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     std::printf("  build: %.2f ms\n  rays:  %.2f ms (%.1f million rays per second)\n", best_build,
                 best_rays, kRays / best_rays / 1000.0);
     std::printf("  rays that hit: %u of %u\n", hits, kRays);
+
+    if (!layers) {
+        uint32_t driver_hits = 0;
+        const double driver = run_driver_rays(device, gpu, layout, set, family, instance, gipa, gdpa,
+                                              times, props.limits.timestampPeriod / 1e6, result,
+                                              input, driver_hits);
+        if (driver > 0) {
+            std::printf("  driver's own ray tracing: %.2f ms (%.1f million rays per second, %u hit)\n",
+                        driver, kRays / driver / 1000.0, driver_hits);
+            std::printf("  our search takes %.1f times as long\n", best_rays / driver);
+        } else {
+            std::printf("  driver's own ray tracing: not available\n");
+        }
+    }
 
     vkDestroyCommandPool(device, commands, nullptr);
     vkDestroyQueryPool(device, times, nullptr);

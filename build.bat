@@ -78,7 +78,7 @@ $out = Join-Path $root 'out'
 New-Item -ItemType Directory -Force (Join-Path $out 'dx12') | Out-Null
 try {
     $files = 'build\Release\gtx16_layer.dll', 'build\Release\gtx16_layer.json', 'build\Release\gtx16_test.exe',
-             'scripts\run_test.bat', 'scripts\run_dx12_test.bat', 'scripts\run_game.bat', 'scripts\run_vulkan.bat', 'scripts\PLAY.bat'
+             'scripts\run_test.bat', 'scripts\run_bench.bat', 'scripts\run_dx12_test.bat', 'scripts\run_game.bat', 'scripts\run_vulkan.bat', 'scripts\PLAY.bat'
     foreach ($f in $files) { Copy-Item -LiteralPath $f -Destination $out -Force -ErrorAction Stop }
     $dx = 'build\Release\gtx16_dx12test.exe', "$vkd3d\x64\d3d12.dll", "$vkd3d\x64\d3d12core.dll", "$dxvk\x64\dxgi.dll"
     foreach ($f in $dx) { Copy-Item -LiteralPath $f -Destination (Join-Path $out 'dx12') -Force -ErrorAction Stop }
