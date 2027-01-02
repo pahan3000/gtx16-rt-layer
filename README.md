@@ -54,6 +54,16 @@ Double-click **run_vulkan.bat** and pick the game's `.exe`. It starts the game w
 the layer only: no files are put into the game folder. For DirectX 12 games use
 **run_game.bat**.
 
+## Play (easy way)
+
+1. On GitHub open **Releases**, open **Nightly**, and download the `.zip`.
+2. Unzip it into a new folder.
+3. Double-click **PLAY.bat**.
+
+It finds the Steam copy of Gears of War: E-Day by itself (or asks once for the game's `.exe`).
+If Windows shows "Windows protected your PC", that is because the file came from the internet.
+A game with Easy Anti-Cheat asks first: `Y` goes on, `A` also stops asking for that game. Offline mode only.
+
 ## Build on your own PC (Windows)
 
 Needs Git and the Visual Studio C++ build tools (`build.bat` shows the install

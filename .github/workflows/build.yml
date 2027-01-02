@@ -40,6 +40,7 @@ jobs:
           copy scripts/run_dx12_test.bat out/
           copy scripts/run_game.bat out/
           copy scripts/run_vulkan.bat out/
+          copy scripts/PLAY.bat out/
           mkdir out/dx12
           copy build/Release/gtx16_dx12test.exe out/dx12/
           copy vkd3d-proton-3.2/x64/d3d12.dll out/dx12/

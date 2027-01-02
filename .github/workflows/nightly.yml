@@ -35,4 +35,4 @@ jobs:
           gh release delete nightly --cleanup-tag --yes || true
           gh release create nightly "$zip" --target "$GITHUB_SHA" --prerelease \
             --title "Nightly $(date -u +%Y-%m-%d) (${GITHUB_SHA::7})" \
-            --notes "Automatic build of the newest code. Nobody has tested it: expect bugs and crashes. Unzip into a new folder and use run_game.bat. It does not bypass anti-cheat. Do not use it online."
+            --notes "Automatic build of the newest code. Nobody has tested it: expect bugs and crashes. Unzip into a new folder and double-click PLAY.bat. It does not bypass anti-cheat. Do not use it online."

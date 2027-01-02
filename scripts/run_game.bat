@@ -16,7 +16,29 @@ foreach ($n in $dlls) {
     if (-not $vulkan -and -not (Test-Path -LiteralPath (Join-Path (Join-Path $here 'dx12') $n))) { Stop-Run "dx12\$n is missing. Run this from the 'out' folder." }
 }
 
+# PLAY.bat: no questions. It remembers the game, or finds Gears in the Steam libraries.
+$easy = $env:GTX16_EASY -eq '1'
+$saved = Join-Path $here 'play_game.txt'
 $game = $env:GTX16_GAME
+if ($easy -and -not $game -and (Test-Path -LiteralPath $saved)) {
+    $last = (Get-Content -LiteralPath $saved -TotalCount 1)
+    if ($last -and (Test-Path -LiteralPath $last -PathType Leaf)) { $game = $last }
+}
+if ($easy -and -not $game) {
+    $steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
+    if ($steam) {
+        $libraries = @($steam)
+        $list = Join-Path $steam 'steamapps\libraryfolders.vdf'
+        if (Test-Path -LiteralPath $list) {
+            foreach ($m in Select-String -LiteralPath $list -Pattern '"path"\s+"([^"]+)"') {
+                $libraries += $m.Matches[0].Groups[1].Value.Replace('\\', '\')
+            }
+        }
+        $game = $libraries |
+            ForEach-Object { "$_\steamapps\common\GoWEDay\FairlightConcept\Binaries\Win64\GoWEDay-Steam.exe" } |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    }
+}
 if (-not $game) {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
@@ -28,6 +50,7 @@ if (-not $game) {
 if (-not (Test-Path -LiteralPath $game -PathType Leaf)) { Stop-Run "file not found: $game" }
 $game = (Get-Item -LiteralPath $game).FullName
 $dir = Split-Path -Parent $game
+if ($easy) { Set-Content -LiteralPath $saved -Value $game }
 
 # Anti-cheat is never bypassed. Unreal games keep the .exe 3 folders deep.
 $top = $dir
@@ -47,7 +70,13 @@ if ($eac) {
     if (Find-Eac) { Stop-Run 'Easy Anti-Cheat is running. Close that game first.' }
     Write-Host 'This game has Easy Anti-Cheat. Go on ONLY if its maker lets you play offline without it.'
     Write-Host 'An offline campaign alone does not mean that. A wrong guess can get your account banned.'
-    if ((Read-Host 'Type YES to go on') -ne 'YES') { Stop-Run 'not confirmed' }
+    # "A" is remembered for this one game; delete eac_ok.txt to be asked again.
+    $agreed = Join-Path $here 'eac_ok.txt'
+    if (@(Get-Content -LiteralPath $agreed -ErrorAction SilentlyContinue) -notcontains $game) {
+        $answer = (Read-Host 'Type Y to go on, or A to go on and never ask again for this game (then Enter)').Trim()
+        if ($answer -eq 'A') { Add-Content -LiteralPath $agreed -Value $game }
+        elseif ($answer -ne 'Y' -and $answer -ne 'YES') { Stop-Run 'not confirmed' }
+    }
 }
 
 # Force closes the game and everything else started from its folder, so the logs are free to zip.
@@ -88,13 +117,15 @@ $zip = Join-Path $here 'logs.zip'
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 
 $example = if ($vulkan) { '-vulkan' } else { '-dx12' }
-$options = Read-Host "Extra start options, for example $example (or just press Enter)"
+$options = ''
+if (-not $easy) { $options = Read-Host "Extra start options, for example $example (or just press Enter)" }
 
 $env:VK_ADD_LAYER_PATH = $here
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_GTX16_rt'
 $env:GTX16_LOG = Join-Path $logs 'gtx16_game_layer.log'
 # Crash test: with no hits the program's scene is not traced at all.
-$mode = Read-Host 'Press Enter to play, or type CRASH (play with crash tracking), FULL (also build the old scene), MISS or HIT'
+$mode = ''
+if (-not $easy) { $mode = Read-Host 'Press Enter to play, or type CRASH (play with crash tracking), FULL (also build the old scene), MISS or HIT' }
 # Crash tracking costs some speed, so it is only on when asked for.
 $crash = $mode -eq 'CRASH'
 $env:GTX16_CRUMBS = if ($crash) { '1' } else { '0' }
@@ -140,12 +171,23 @@ try {
     $start.UseShellExecute = $false
     [Diagnostics.Process]::Start($start) | Out-Null
     $wait = 'The game is starting. Press Enter here to FORCE CLOSE it and collect the logs (unsaved progress is lost)'
-    if (-not $eac) { Read-Host $wait | Out-Null }
+    if ($easy) { $wait = 'The game is starting. This window closes after you quit the game. Enter FORCE CLOSES it.' }
+    if (-not $eac -and -not $easy) { Read-Host $wait | Out-Null }
     else {
         # Watch while waiting: some games restart themselves with anti-cheat.
+        # PLAY.bat also ends once the game has been gone for 15 seconds (or never showed up in 90).
+        $last = Get-Date
+        $seen = $false
         Write-Host $wait
         while (-not ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter')) {
-            if (Find-Eac) {
+            if ($easy) {
+                $name = [IO.Path]::GetFileNameWithoutExtension($game)
+                $alive = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                    $_.ProcessName -eq $name -or ($_.Path -and $_.Path.StartsWith("$top\", [StringComparison]::OrdinalIgnoreCase)) }
+                if ($alive) { $seen = $true; $last = Get-Date }
+                elseif (((Get-Date) - $last).TotalSeconds -gt $(if ($seen) { 15 } else { 90 })) { break }
+            }
+            if ($eac -and (Find-Eac)) {
                 Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($game)) -ErrorAction SilentlyContinue | Stop-Process -Force
                 Write-Host 'STOPPED: Easy Anti-Cheat started, so the game was closed. This game cannot be used.'
                 Start-Sleep -Seconds 3
