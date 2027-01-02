@@ -12,7 +12,7 @@ struct Hit { vec4 hit; vec4 ids; vec4 more; vec4 place[6]; };
 // (acceleration structure address, mark) for each. The layer puts its address in place of the
 // two numbers in gtx16_scene.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Table { uvec4 v[]; };
-const uint kTable = 1u + 1572864u * 6u + 65536u * 6u, kScenes = 4u;
+const uint kTable = 1u + 1572864u * 8u + 65536u * 6u, kScenes = 4u;
 
 // The acceleration structure to search. Often the program's one cannot be read from the shader
 // (wanted is 0, or not one we saw being built): then take the one built last, as trace.comp does.

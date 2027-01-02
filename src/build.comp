@@ -21,7 +21,7 @@ layout(push_constant) uniform Push {
 
 const uint kObjects = 128u, kPlaced = kObjects + 16384u * 16u, kStore = kPlaced + 65536u * 16u;
 const uint kSortAt = kStore + 1572864u * 48u;  // (key, triangle) for every triangle of the scene
-const uint kMaxScene = 1572864u, kLeaf = 2u;  // as in capture.cpp
+const uint kMaxScene = 1572864u, kLeaf = 1u;  // as in capture.cpp
 
 uvec2 at(uvec2 address, uint bytes) {
     uint carry;
@@ -78,7 +78,7 @@ void write_matrices(uint me) {
     mat3 back = determinant(turn) != 0.0 ? inverse(turn) : mat3(0.0);
     vec3 move = vec3(row[0].w, row[1].w, row[2].w);
     Vectors scene = Vectors(push.scene);
-    uint to = 1u + kMaxScene * 6u + me * 6u;
+    uint to = 1u + kMaxScene * 8u + me * 6u;
     for (uint r = 0u; r < 3u; r++) {
         vec3 b = vec3(back[0][r], back[1][r], back[2][r]);
         scene.v[to + r] = row[r];
@@ -241,7 +241,8 @@ void place_triangle(uint me) {
                                            float(m.w[13] & 0xffffffu), float(geometry >> 1u));
 }
 
-// The tree: leaf j holds the (up to) 2 triangles from 2 * j on, in sorted order. Above the
+// The tree: leaf j holds triangle j, in sorted order (kLeaf is 1: two shared a box badly when
+// one was large and one small). Above the
 // leaves is a radix tree (Karras 2012): each node splits its leaves where the highest bit of
 // their keys changes, which is a border in space. With L leaves, nodes 0 to L - 2 are the
 // inner ones (0 is the top) and leaf j is node L - 1 + j.

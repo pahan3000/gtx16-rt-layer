@@ -27,7 +27,7 @@ const uint32_t kMaxTriangles = 3 << 19;  // 1.5 million  // as in build.comp and
 // Header, at most one node per triangle (2 vec4 each), 4 vec4 per triangle (see trace.comp).
 // After the room for the triangles: two 3x4 matrices for each placed object.
 const uint32_t kMaxMatrices = 65536;
-const VkDeviceSize kMatricesAt = 1 + VkDeviceSize(kMaxTriangles) * 6;  // in vec4
+const VkDeviceSize kMatricesAt = 1 + VkDeviceSize(kMaxTriangles) * 8;  // in vec4
 const VkDeviceSize kSceneBytes = (kMatricesAt + VkDeviceSize(kMaxMatrices) * 6) * 16;
 // Several scenes: up to this many buffers. Only the first has the table trace.comp reads
 // after its matrices (the scene built last, then one entry for each buffer).
