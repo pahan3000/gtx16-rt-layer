@@ -153,6 +153,14 @@ $admin = $false
 try { $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators') } catch {}
 
 $failed = 0  # 1: keep the window open
+# PLAY.bat hides this window while the game runs. It comes back if something goes wrong.
+$window = [IntPtr]::Zero
+try {
+    if ($easy) {
+        $win = Add-Type -Name Window -Namespace Gtx16 -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int how);'
+        $window = $win::GetConsoleWindow()
+    }
+} catch {}
 $began = Get-Date
 try {
     Restore-Game
@@ -170,8 +178,9 @@ try {
     $start.Arguments = $options
     $start.UseShellExecute = $false
     [Diagnostics.Process]::Start($start) | Out-Null
+    if ($window -ne [IntPtr]::Zero) { $win::ShowWindow($window, 0) | Out-Null }
     $wait = 'The game is starting. Press Enter here to FORCE CLOSE it and collect the logs (unsaved progress is lost)'
-    if ($easy) { $wait = 'The game is starting. This window closes after you quit the game. Enter FORCE CLOSES it.' }
+    if ($easy) { $wait = 'The game is starting. This window hides until you quit the game.' }
     if (-not $eac -and -not $easy) { Read-Host $wait | Out-Null }
     else {
         # Watch while waiting: some games restart themselves with anti-cheat.
@@ -247,5 +256,8 @@ if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -CaseSen
 if ($events -ne 'no graphics driver events') { $failed = 1 }
 if ((Test-Path -LiteralPath $crashed) -and (Get-Item -LiteralPath $crashed).Length -gt 0) { $failed = 1 }
 foreach ($n in $dlls) { if (Test-Path -LiteralPath (Join-Path $dir "$n.gtx16_backup")) { $failed = 1 } }
-if ($failed) { Write-Host 'Something went wrong. This window stays open.' }
+if ($failed) {
+    if ($window -ne [IntPtr]::Zero) { $win::ShowWindow($window, 5) | Out-Null }
+    Write-Host 'Something went wrong. This window stays open.'
+}
 exit $failed
