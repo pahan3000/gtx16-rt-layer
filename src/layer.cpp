@@ -184,6 +184,64 @@ void count_rewrite(VkDevice device) {
     if (n <= 20 || n % 100 == 0) logf("ray query shader rewritten (%u so far)", n);
 }
 
+// The game's own shaders given to the driver since the last "load" line.
+std::atomic<unsigned> g_built{0};
+std::atomic<long long> g_built_us{0};  // time of all threads added up
+
+struct BuildTimer {
+    unsigned count;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~BuildTimer() {
+        g_built += count;
+        g_built_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+    }
+};
+
+// Once a second, also while no picture is shown: what keeps the PC busy.
+void log_load() {
+    static std::mutex lock;  // every device has its own watch thread
+    static long long last = 0;
+    std::lock_guard<std::mutex> guard(lock);
+    if (now_ms() - last < 1000) return;
+    last = now_ms();
+    const unsigned built = g_built.exchange(0);
+    const double work = g_built_us.exchange(0) / 1e6;
+#ifdef _WIN32
+    static unsigned long long old_game = 0, old_idle = 0, old_all = 0, old_read = 0;
+    static DWORD old_faults = 0;
+    auto ticks = [](const FILETIME &t) { return (unsigned long long)t.dwHighDateTime << 32 | t.dwLowDateTime; };
+    FILETIME created, exited, kernel, user, idle, system_kernel, system_user;
+    IO_COUNTERS io{};
+    PROCESS_MEMORY_COUNTERS own{};
+    MEMORYSTATUSEX ram{};
+    ram.dwLength = sizeof ram;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) ||
+        !GetSystemTimes(&idle, &system_kernel, &system_user) || !GlobalMemoryStatusEx(&ram))
+        return;
+    GetProcessIoCounters(GetCurrentProcess(), &io);
+    GetProcessMemoryInfo(GetCurrentProcess(), &own, sizeof own);
+    const unsigned long long game = ticks(kernel) + ticks(user);
+    const unsigned long long all = ticks(system_kernel) + ticks(system_user);  // kernel includes idle
+    const unsigned long long rest = ticks(idle);
+    if (old_all && all > old_all) {
+        const double total = (double)(all - old_all);
+        logf("load: CPU game %.0f%%, whole PC %.0f%% | free RAM %u of %u MB | game read %u MB, page faults %lu"
+             " | game shaders built %u (%.1f s of work)",
+             100 * (game - old_game) / total, 100 * (1 - (rest - old_idle) / total),
+             (unsigned)(ram.ullAvailPhys >> 20), (unsigned)(ram.ullTotalPhys >> 20),
+             (unsigned)((io.ReadTransferCount - old_read) >> 20), (unsigned long)(own.PageFaultCount - old_faults),
+             built, work);
+    }
+    old_game = game;
+    old_all = all;
+    old_idle = rest;
+    old_read = io.ReadTransferCount;
+    old_faults = own.PageFaultCount;
+#else
+    if (built) logf("load: game shaders built %u (%.1f s of work)", built, work);
+#endif
+}
+
 // How much graphics card memory the program uses, and how much Windows lets it have.
 void log_memory(const DeviceData &data) {
     if (!data.memory2) return;
@@ -253,6 +311,7 @@ void start_watch(VkDevice device, DeviceData &data) {
     std::thread([device, fence, status, destroy, watch = data.watch, copy = data] {
         long long said = 0;  // the picture after which we already reported a stall
         while (!watch->stop) {
+            log_load();
             const VkResult result = status(device, fence);
             if (result == VK_ERROR_DEVICE_LOST) {
                 check_lost(device, copy, result, "the layer's own watch");
@@ -582,7 +641,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(
     InlineShaders shaders;
     if (data.fake)
         for (uint32_t i = 0; i < count; i++) shaders.patch(device, data.own_scene(), infos[i].stage);
-    const VkResult result = data.create_compute(device, cache, count, infos, alloc, out);
+    VkResult result;
+    {
+        BuildTimer timer{count};
+        result = data.create_compute(device, cache, count, infos, alloc, out);
+    }
     for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i], traits[i]);
     for (uint32_t i = 0; result >= 0 && i < count; i++)
         if (out[i] && !raygen[i].empty()) drv_pipeline(device, out[i], infos[i], raygen[i], &sizes[i * 3]);
@@ -605,7 +668,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(
         for (uint32_t i = 0; i < count; i++)
             for (uint32_t j = 0; infos[i].pStages && j < infos[i].stageCount; j++)
                 shaders.patch(device, data.own_scene(), infos[i].pStages[j]);
-    const VkResult result = data.create_graphics(device, cache, count, infos, alloc, out);
+    VkResult result;
+    {
+        BuildTimer timer{count};
+        result = data.create_graphics(device, cache, count, infos, alloc, out);
+    }
     for (uint32_t i = 0; result >= 0 && i < count; i++) crumbs_pipeline(out[i], names[i]);
     check_pipeline(device, data, result, "graphics");
     return result;
