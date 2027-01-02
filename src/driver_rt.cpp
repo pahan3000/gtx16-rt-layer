@@ -38,6 +38,7 @@ const uint32_t kTableBytes = 5 * 16, kHeapBytes = 16;
     X(CreatePipelineCache) X(DestroyPipelineCache) X(GetPipelineCacheData) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateRayTracingPipelinesKHR) \
     X(CreateComputePipelines) X(DestroyPipeline) X(GetRayTracingShaderGroupHandlesKHR) \
+    X(GetRayTracingShaderGroupStackSizeKHR) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
     X(BindBufferMemory) X(MapMemory) X(GetBufferDeviceAddress) X(CmdBindPipeline) X(CmdDispatch) \
     X(CmdPushDataEXT) X(CmdPipelineBarrier) X(CmdUpdateBuffer) X(CmdBindResourceHeapEXT) X(GetAccelerationStructureDeviceAddressKHR) \
@@ -673,6 +674,16 @@ void build(Device &d, Job &job) {
 #ifdef VK_KHR_pipeline_binary
             if (!why.empty()) d.log("driver ray tracing: the driver did not take a saved shader (%s)", why.c_str());
 #endif
+            // Memory one ray needs in each part. The driver keeps that much for every thread of the card.
+            if (d.GetRayTracingShaderGroupStackSizeKHR) {
+                auto stack = [&](uint32_t group, VkShaderGroupShaderKHR part) {
+                    return (unsigned long long)d.GetRayTracingShaderGroupStackSizeKHR(device, t.pipeline, group, part);
+                };
+                d.log("driver ray tracing: shader %016llx stack: start %llu, miss %llu, hit %llu, any hit %llu bytes",
+                      (unsigned long long)print, stack(0, VK_SHADER_GROUP_SHADER_GENERAL_KHR),
+                      stack(1, VK_SHADER_GROUP_SHADER_GENERAL_KHR), stack(2, VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR),
+                      stack(2, VK_SHADER_GROUP_SHADER_ANY_HIT_KHR));
+            }
             d.log("driver ray tracing: shader %016llx ready in %.2f s, without compiling: %s",
                   (unsigned long long)print, took.count(), !asks ? "not asked" : stored ? "yes" : "no");
         }

@@ -18,6 +18,9 @@ struct Next {
     PFN_vkGetImageMemoryRequirements image_needs;
     PFN_vkCreateAccelerationStructureKHR create_scene;
     PFN_vkDestroyAccelerationStructureKHR destroy_scene;
+#ifdef VK_KHR_device_address_commands
+    PFN_vkCreateAccelerationStructure2KHR create_scene2;
+#endif
 };
 
 std::mutex g_lock;
@@ -96,6 +99,16 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateScene(VkDevice device, const VkAcceleration
     return result;
 }
 
+#ifdef VK_KHR_device_address_commands
+// The newer call, which vkd3d-proton uses when the driver has it.
+VKAPI_ATTR VkResult VKAPI_CALL CreateScene2(VkDevice device, const VkAccelerationStructureCreateInfo2KHR *info,
+                                            const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out) {
+    const VkResult result = next_of(device).create_scene2(device, info, alloc, out);
+    if (result == VK_SUCCESS) add(2, (uint64_t)*out, kScenes, info->addressRange.size);
+    return result;
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL DestroyScene(VkDevice device, VkAccelerationStructureKHR scene,
                                         const VkAllocationCallbacks *alloc) {
     remove(2, (uint64_t)scene);
@@ -123,6 +136,9 @@ PFN_vkVoidFunction vram_hook(VkDevice device, const char *wanted, PFN_vkVoidFunc
     COUNT(vkDestroyImage, destroy_image, DestroyImage)
     COUNT(vkCreateAccelerationStructureKHR, create_scene, CreateScene)
     COUNT(vkDestroyAccelerationStructureKHR, destroy_scene, DestroyScene)
+#ifdef VK_KHR_device_address_commands
+    COUNT(vkCreateAccelerationStructure2KHR, create_scene2, CreateScene2)
+#endif
 #undef COUNT
     return next;
 }
