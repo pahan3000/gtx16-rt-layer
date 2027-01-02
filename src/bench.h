@@ -5,12 +5,14 @@
 #include "bench_driver.h"
 #include "bench_shader.h"
 #include "leaves_shader.h"
+#include "messy_leaves_shader.h"
+#include "messy_shader.h"
 
 
 static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
                      VkPipelineLayout layout, VkDescriptorSetLayout set_layout, uint32_t family,
                      PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa,
-                     uint32_t kWide, uint32_t kHigh, uint32_t layers = 0) {
+                     uint32_t kWide, uint32_t kHigh, uint32_t layers = 0, bool messy = false) {
     auto memory_props = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(
         instance, "vkGetPhysicalDeviceMemoryProperties");
     auto properties =
@@ -144,8 +146,10 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
     }
 
     VkShaderModuleCreateInfo code{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    code.codeSize = layers ? sizeof(kLeavesShader) : sizeof(kBenchShader);
-    code.pCode = layers ? kLeavesShader : kBenchShader;
+    code.codeSize = messy ? (layers ? sizeof(kMessyLeavesShader) : sizeof(kMessyShader))
+                          : (layers ? sizeof(kLeavesShader) : sizeof(kBenchShader));
+    code.pCode = messy ? (layers ? kMessyLeavesShader : kMessyShader)
+                       : (layers ? kLeavesShader : kBenchShader);
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -260,6 +264,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
         hits = 0;
         for (uint32_t i = 0; i < kRays; i++) hits += result[i] > (layers ? 0.85f + 0.25f * (layers - 1) : 0.0f);
     }
+    if (messy) std::printf("Messy rays. ");
     if (layers)
         std::printf("See-through speed test, %u layers (%u triangles, %u rays), build on the graphics card:\n",
                     layers, kPlaced * kEach, kRays);
@@ -274,7 +279,7 @@ static int run_bench(VkInstance instance, VkPhysicalDevice gpu, VkDevice device,
         uint32_t driver_hits = 0;
         const double driver = run_driver_rays(device, gpu, layout, set, family, instance, gipa, gdpa,
                                               times, props.limits.timestampPeriod / 1e6, result,
-                                              input, driver_hits);
+                                              input, driver_hits, messy);
         if (driver > 0) {
             std::printf("  driver's own ray tracing: %.2f ms (%.1f million rays per second, %u hit)\n",
                         driver, kRays / driver / 1000.0, driver_hits);

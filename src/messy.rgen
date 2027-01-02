@@ -1,0 +1,23 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+// The rays of messy.comp through the driver's own ray tracing.
+//   glslangValidator --target-env vulkan1.2 --vn kMessyRaygen src/messy.rgen -o src/messy_rgen.h
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std430) writeonly buffer Out { float t[]; };
+layout(location = 0) rayPayloadEXT float far;
+
+uint mix_bits(uint v) {
+    v = v * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+float random(uint n) { return float(mix_bits(n) >> 8u) / 16777216.0; }
+
+void main() {
+    uint i = gl_LaunchIDEXT.y * 512u + gl_LaunchIDEXT.x;
+    vec2 target = vec2(random(4u * i), random(4u * i + 1u)) * 1.4 - 0.7;
+    vec2 tilt = vec2(random(4u * i + 2u), random(4u * i + 3u)) * 0.1 - 0.05;
+    vec3 origin = vec3(target - tilt, -1.0), dir = normalize(vec3(tilt, 1.0));
+    traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 0xff, 0, 0, 0, origin, 0.001, dir, 100.0, 0);
+    t[i] = far;
+}

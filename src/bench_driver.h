@@ -4,6 +4,7 @@
 #include "bench_rchit.h"
 #include "bench_rgen.h"
 #include "bench_rmiss.h"
+#include "messy_rgen.h"
 
 // The best time in ms for 512 x 512 rays, or -1 if this could not run. hits: how many rays hit.
 template <class Input>
@@ -11,7 +12,7 @@ static double run_driver_rays(VkDevice device, VkPhysicalDevice gpu, VkPipelineL
                               VkDescriptorSet set, uint32_t family, VkInstance instance,
                               PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa,
                               VkQueryPool times, double ms_per_tick, float *result, Input input,
-                              uint32_t &hits) {
+                              uint32_t &hits, bool messy) {
 #define D(name) auto name = (PFN_##name)gdpa(device, #name)
     D(vkCreateShaderModule); D(vkDestroyShaderModule); D(vkCreateRayTracingPipelinesKHR);
     D(vkGetRayTracingShaderGroupHandlesKHR); D(vkDestroyPipeline); D(vkCreateCommandPool);
@@ -28,7 +29,8 @@ static double run_driver_rays(VkDevice device, VkPhysicalDevice gpu, VkPipelineL
     properties(gpu, &props);
 
     const struct { const uint32_t *code; size_t size; VkShaderStageFlagBits stage; } code[3] = {
-        {kBenchRaygen, sizeof(kBenchRaygen), VK_SHADER_STAGE_RAYGEN_BIT_KHR},
+        {messy ? kMessyRaygen : kBenchRaygen, messy ? sizeof(kMessyRaygen) : sizeof(kBenchRaygen),
+         VK_SHADER_STAGE_RAYGEN_BIT_KHR},
         {kBenchMiss, sizeof(kBenchMiss), VK_SHADER_STAGE_MISS_BIT_KHR},
         {kBenchHit, sizeof(kBenchHit), VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR}};
     VkPipelineShaderStageCreateInfo stages[3];

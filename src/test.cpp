@@ -697,6 +697,15 @@ int main() {
                 if (count == 2 && run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex,
                                             gipa, vkGetDeviceProcAddr, 50, 100, layers))
                     return 1;
+            // The same again with rays that do not run side by side.
+            for (int i = 0; i < count; i++)
+                if (run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex, gipa,
+                              vkGetDeviceProcAddr, sizes[i][0], sizes[i][1], 0, true))
+                    return 1;
+            for (uint32_t layers : {1, 4, 16})
+                if (count == 2 && run_bench(instance, gpu, device, layout, set, qci.queueFamilyIndex,
+                                            gipa, vkGetDeviceProcAddr, 50, 100, layers, true))
+                    return 1;
         }
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyShaderModule(device, pci.stage.module, nullptr);
