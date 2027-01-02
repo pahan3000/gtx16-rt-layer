@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The log shows what fills video memory (`video memory:` lines).
 - The log shows once a second what keeps the PC busy (`load:` lines): processor, free RAM, reading, and
   the game's own shader building.
 - The layer now keeps the compiled ray tracing shaders itself (folder `gtx16_shaders`), if the driver supports it.

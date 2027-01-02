@@ -14,6 +14,7 @@
 #include "driver_rt.h"
 #include "stages.h"
 #include "stable.h"
+#include "vram.h"
 #include "rayquery.h"
 
 #include <atomic>
@@ -252,9 +253,12 @@ void log_memory(const DeviceData &data) {
     data.memory2(data.gpu, &memory);
     const auto &m = memory.memoryProperties;
     for (uint32_t i = 0; i < m.memoryHeapCount; i++)
-        if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
             logf("memory: heap %u uses %u MB, Windows budget %u MB", i, (unsigned)(budget.heapUsage[i] >> 20),
                  (unsigned)(budget.heapBudget[i] >> 20));
+            // Only the large heap is the video memory that runs out.
+            if (m.memoryHeaps[i].size > (1ull << 30)) vram_report(logf, m, i, budget.heapUsage[i]);
+        }
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX own{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own))
@@ -1297,7 +1301,12 @@ PFN_vkVoidFunction device_function(VkDevice device, const char *wanted) {
 
 // The settings changes go on top of everything else.
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char *wanted) {
-    return stages_hook(device, wanted, device_function(device, wanted));
+    PFN_vkGetDeviceProcAddr next;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        next = g_devices[key(device)].gdpa;
+    }
+    return stages_hook(device, wanted, vram_hook(device, wanted, device_function(device, wanted), next));
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance,
