@@ -85,11 +85,7 @@ const uint32_t kMaxPlaced = kMaxMatrices, kMaxObjects = 16384, kMaxKept = kMaxTr
 // The work buffer: sizes of later steps, objects, placed objects, kept triangles.
 const VkDeviceSize kObjectsAt = 128, kPlacedAt = kObjectsAt + kMaxObjects * 16,
                    kStoreAt = kPlacedAt + kMaxPlaced * 16, kSortAt = kStoreAt + kMaxKept * 48,
-                   // Joining the groups: its state and work sizes, sums, and each group's choice.
-                   kTreeAt = kSortAt + VkDeviceSize(kMaxTriangles) * 8,
-                   kNearAt = kTreeAt + 64 + (192 + 12288) * 4,
-                   kWorkBytes = kNearAt + VkDeviceSize(kMaxTriangles) * 4;
-const uint32_t kRounds = 46;  // of joining, as in build.comp
+                   kWorkBytes = kSortAt + VkDeviceSize(kMaxTriangles) * 8;
 
 // GTX16_TIMES=1: what one command buffer's builds spend their time on.
 enum Part { kDriver, kKeep, kPlace, kSort, kBoxes, kParts };
@@ -255,7 +251,7 @@ void step(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t number, uin
           VkDeviceSize indirect = 0) {
     push.step = number;
     c.CmdPushConstants(cmd, c.builder_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    if (number < 3 || number == 10 || number == 15 || number == 17)
+    if (number < 3)
         c.CmdDispatch(cmd, (items + 63) / 64, 1, 1);
     else  // an earlier step wrote how much work this is
         c.CmdDispatchIndirect(cmd, c.work_buffer, indirect);
@@ -263,23 +259,6 @@ void step(Capture &c, VkCommandBuffer cmd, BuildPush &push, uint32_t number, uin
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                      VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
-}
-
-// Joins neighbouring triangles, then neighbouring groups, into the tree (see build.comp).
-// Every round is recorded; once one group is left, the rounds have no work.
-void join_tree(Capture &c, VkCommandBuffer cmd, BuildPush &push) {
-    step(c, cmd, push, 9, 0, 0);   // the leaves, and the list of them
-    step(c, cmd, push, 10, 1);     // the count and the work sizes
-    const VkDeviceSize groups = kTreeAt + 16, blocks = kTreeAt + 32, sums = kTreeAt + 48;
-    for (push.objects = 0; push.objects < kRounds; push.objects++) {  // in these steps: the round
-        step(c, cmd, push, 11, 0, groups);  // which neighbour suits each group best
-        step(c, cmd, push, 12, 0, groups);  // join those that chose each other
-        step(c, cmd, push, 13, 0, blocks);  // close up the list
-        step(c, cmd, push, 14, 0, sums);
-        step(c, cmd, push, 15, 1);
-        step(c, cmd, push, 16, 0, blocks);
-        step(c, cmd, push, 17, 1);
-    }
 }
 
 // One pass of sort.comp. Its work size is in the third record of the work buffer.
@@ -579,18 +558,12 @@ void gpu_scene(Capture &c, VkCommandBuffer cmd, const Build &build) {
     step(c, cmd, push, 3, 0, 0);         // place the triangles, in sorted order
     time_end(c, cmd, timed);
     timed = time_start(c, cmd, kBoxes);
-    // GTX16_OLD_TREE=1: the quicker to build, slower to search tree, to compare.
-    const char *old_tree = std::getenv("GTX16_OLD_TREE");
-    if (!old_tree || *old_tree != '1') {
-        join_tree(c, cmd, push);
-    } else {
-        push.objects = sorted;               // in these steps: whether the keys are in order
-        step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
-        // Boxes around every 8, 64, ... leaves (8^6 covers the most there can be), then each
-        // node's box from those.
-        for (push.objects = 1; push.objects <= 6; push.objects++) step(c, cmd, push, 5, 0, 16);
-        step(c, cmd, push, 8, 0, 16);
-    }
+    push.objects = sorted;               // in these steps: whether the keys are in order
+    step(c, cmd, push, 4, 0, 16);        // the nodes, and the boxes of the leaves
+    // Boxes around every 8, 64, ... leaves (8^6 covers the most there can be), then each
+    // node's box from those.
+    for (push.objects = 1; push.objects <= 6; push.objects++) step(c, cmd, push, 5, 0, 16);
+    step(c, cmd, push, 8, 0, 16);
     time_end(c, cmd, timed);
     // Tell the shaders where the scene of this acceleration structure is.
     VkAccelerationStructureDeviceAddressInfoKHR where{
@@ -979,8 +952,6 @@ Capture *capture_create(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
             c->DestroyPipeline(device, c->builder, nullptr);
             c->builder = VK_NULL_HANDLE;
         }
-        const char *old_tree = std::getenv("GTX16_OLD_TREE");
-        c->log("search tree: %s", old_tree && *old_tree == '1' ? "previous (radix)" : "new (PLOC)");
         c->log(c->builder ? "GPU build is on" : "GPU build: could not be set up, so every ray misses");
     }
     std::lock_guard<std::mutex> guard(g_lock);
